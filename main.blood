@@ -1,0 +1,54 @@
+namespace myscreen
+
+priv extern service Native {
+    fn app_run() = "ms_app_run"
+    fn selftest(dir: [u8]) -> i32 = "ms_dev_selftest"
+}
+
+/// Frames the planner will write for `duration` seconds at `fps`.
+@export("ms_plan_frame_count")
+pub fn plan_frame_count(duration: f64, fps: f64) -> u64 {
+    myscreen.plan.frame_count(myscreen.plan.Options { duration, fps })
+}
+
+/// settings: duration, fps, zoom, auto_zoom (0/1), smooth_cursor (0/1).
+@export("ms_plan")
+pub fn plan(events: [f64], settings: [f64], mut out: [f64]) -> i32 {
+    if settings.len() < 5 { return 1 }
+    let o = myscreen.plan.Options {
+        duration: settings[0]
+        fps: settings[1]
+        zoom: settings[2]
+        auto_zoom: settings[3] > 0.5
+        smooth_cursor: settings[4] > 0.5
+    }
+    myscreen.plan.plan(events, o, mut out)
+    0
+}
+
+/// out: out_w, out_h, x, y, w, h.
+@export("ms_layout")
+pub fn layout(src_w: f64, src_h: f64, padding: f64, aspect: f64, out_w: f64, mut out: [f64]) -> i32 {
+    if out.len() < 6 { return 1 }
+    let l = myscreen.layout.fit(src_w, src_h, padding, aspect, out_w)
+    out[0] = l.out_w
+    out[1] = l.out_h
+    out[2] = l.x
+    out[3] = l.y
+    out[4] = l.w
+    out[5] = l.h
+    0
+}
+
+/// `myscreen` runs the app; `myscreen --selftest DIR` renders synthetic captures into DIR.
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native } {
+        let args = std.os.args()
+        if args.len() >= 2 && args[0] == "--selftest" {
+            let bytes = std.bytes.of_str(args[1])
+            return if Native.selftest(bytes.view_of()) == 0 { 0 } else { 1 }
+        }
+        Native.app_run()
+        0
+    }
+}

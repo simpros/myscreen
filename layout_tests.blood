@@ -1,0 +1,21 @@
+namespace myscreen.layout
+
+test "no padding fills the canvas" {
+    let l = fit(1600.0, 1000.0, 0.0, 0.0, 1600.0)
+    assert l.out_h == 1000.0
+    assert l.w == 1600.0 && l.x == 0.0
+}
+
+test "padding leaves an even margin on a wide source" {
+    let l = fit(1600.0, 900.0, 0.1, 0.0, 1920.0)
+    let side = l.x
+    let top = l.y
+    assert std.f64.max(side - top, top - side) < 2.0
+}
+
+test "a fixed aspect letterboxes the content" {
+    let l = fit(1000.0, 1000.0, 0.0, 16.0 / 9.0, 1920.0)
+    assert l.out_h == 1080.0
+    assert l.h == 1080.0 && l.w == 1080.0
+    assert l.x == 420.0
+}

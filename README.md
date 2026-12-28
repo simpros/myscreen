@@ -1,0 +1,54 @@
+# MyScreen
+
+Polished screenshots and screen recordings for macOS, for showing new features to stakeholders.
+
+- **Capture bar** in native Liquid Glass (macOS 26+): pick the entire screen, a window (hover and click), or an area (drag).
+- **Screenshots** land in an editor with a gradient background, padding, rounded corners and a soft shadow. Copy or export as PNG.
+- **Recordings** hide the real cursor and redraw a smoothed one. The camera **zooms toward your clicks automatically** and eases back out. Click ripples show where you clicked. Export as MP4 at 1080p, 1440p or 4K.
+- Native AppKit throughout: menu bar item, inspector, unified toolbar, AVKit player.
+
+Press **⇧⌘6** anywhere to open the capture bar, or to stop a recording. Raw recordings go to `~/Movies/MyScreen`, each with a `.myscreen.json` cursor track, so you can reopen them and restyle later.
+
+## Requirements
+
+- macOS 15+ on Apple Silicon (Liquid Glass needs macOS 26; older systems get a vibrant material instead)
+- Xcode Command Line Tools
+- [Blood](https://github.com/anomalyco/blood) 0.0.25+
+
+## Build and run
+
+```sh
+./scripts/bundle.sh          # builds build/MyScreen.app
+open build/MyScreen.app
+```
+
+The first capture asks for **Screen & System Audio Recording** permission. The app is signed ad hoc by default, so macOS asks again after each rebuild. To stop that, sign with a stable identity:
+
+```sh
+MYSCREEN_SIGN_ID="Apple Development: you@example.com" ./scripts/bundle.sh
+```
+
+## Develop
+
+```sh
+blood test                                   # planner + layout tests
+blood check && blood lint                    # before committing
+blood build myscreen.main -o build/myscreen
+./build/myscreen --selftest /tmp/ms          # render synthetic captures through the real pipeline
+```
+
+`--selftest` needs no permissions. It writes `still.png`, `export.mp4` and a few extracted frames, so you can check rendering changes by eye.
+
+## How it's built
+
+| Part | Where | Does |
+|---|---|---|
+| Camera planner | `plan.blood` | Groups clicks into zoom segments, runs critically damped springs for the camera and cursor, and computes click pulses. Writes one record per frame. |
+| Layout | `layout.blood` | Places the content on the canvas for the chosen padding and aspect ratio |
+| Exports | `main.blood` | `ms_plan`, `ms_layout`: the C ABI the native layer calls |
+| App shell | `mac/app.m` | Menu bar item, glass capture bar, countdown, recording HUD, hotkey |
+| Capture | `mac/capture.m` | Window/area picker, ScreenCaptureKit screenshots and `SCRecordingOutput` recording, cursor tracking |
+| Rendering | `mac/render.m` | One Core Image pipeline, used for preview (`AVVideoCompositing`) and export |
+| Editor | `mac/editor.m` | Split view with inspector, toolbar, PNG/MP4 export |
+
+Blood calls into `ms_app_run`. The native side calls back into the Blood exports on the main thread only. The compositor reads a precomputed frame track, so Blood code never runs on AVFoundation's render threads.

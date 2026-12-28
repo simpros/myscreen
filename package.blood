@@ -1,0 +1,27 @@
+/// myscreen: polished screenshots and screen recordings for macOS.
+/// Blood owns the logic (camera planning, layout); `mac/*.m` is the native AppKit/ScreenCaptureKit shell.
+Package {
+    name: "myscreen"
+    version: "0.1.0"
+    entry: "myscreen.main"
+    ffi: Ffi {
+        symbols: ["ms_*"]
+        macos: Link {
+            c_sources: ["mac/app.m", "mac/capture.m", "mac/editor.m", "mac/render.m", "mac/dev.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wno-unused-parameter"]
+            frameworks: [
+                "AppKit",
+                "AVFoundation",
+                "AVKit",
+                "Carbon",
+                "CoreImage",
+                "CoreMedia",
+                "CoreVideo",
+                "QuartzCore",
+                "ScreenCaptureKit",
+                "UniformTypeIdentifiers",
+            ]
+        }
+    }
+}

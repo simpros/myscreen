@@ -1,0 +1,183 @@
+namespace myscreen.plan
+
+// The camera planner: turns recorded cursor events into a per-frame camera track.
+//
+// Wire format (flat f64 so the native side can pass plain C arrays):
+//   events, stride EVENT_STRIDE: t (seconds), x, y (0..1, top-left origin), kind (0 move, 1 click)
+//   frames, stride FRAME_STRIDE: cam_x, cam_y (viewport center, 0..1), zoom (>= 1),
+//                                cur_x, cur_y (0..1), click (0..1 pulse)
+
+pub const EVENT_STRIDE: u64 = 4
+pub const FRAME_STRIDE: u64 = 6
+
+/// How the planner should move the camera.
+@derive(Copy)
+pub struct Options {
+    duration: f64
+    fps: f64
+    zoom: f64 = 1.8
+    auto_zoom: bool = true
+    smooth_cursor: bool = true
+}
+
+/// A stretch of time the camera spends zoomed in.
+@derive(Copy)
+pub struct Segment {
+    start: f64
+    end: f64
+}
+
+// Clicks closer than this stay in one zoom segment.
+priv const CLICK_GAP: f64 = 3.0
+// The camera starts moving this long before the first click, so it lands as the click happens.
+priv const LEAD: f64 = 0.6
+// It stays zoomed this long after the last click.
+priv const HOLD: f64 = 1.6
+// Segments closer than this merge, so the camera never bounces out and straight back in.
+priv const MERGE_GAP: f64 = 1.2
+// Spring stiffness (critically damped): camera feels heavy, cursor feels quick.
+priv const CAMERA_OMEGA: f64 = 5.0
+priv const CURSOR_OMEGA: f64 = 16.0
+priv const PULSE_SECONDS: f64 = 0.4
+
+@derive(Copy)
+priv struct Spring {
+    x: f64
+    v: f64
+}
+
+/// Advance a critically damped spring toward `target` by `dt` seconds (exact solution, never overshoots).
+priv fn Spring.step(s: Spring, target: f64, omega: f64, dt: f64) -> Spring {
+    let d = s.x - target
+    let k = s.v + omega * d
+    let e = std.f64.exp(0.0 - omega * dt)
+    Spring { x: target + (d + k * dt) * e, v: (s.v - omega * k * dt) * e }
+}
+
+priv fn event_count(events: [f64]) -> u64 { events.len() / EVENT_STRIDE }
+
+priv fn ev_t(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE] }
+priv fn ev_x(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE + 1] }
+priv fn ev_y(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE + 2] }
+priv fn ev_click(events: [f64], i: u64) -> bool { events[i * EVENT_STRIDE + 3] > 0.5 }
+
+/// Group clicks into zoom segments. Events must be sorted by time.
+pub fn segments(events: [f64], duration: f64) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let open = false
+    let start = 0.0
+    let last = 0.0
+    for i in 0..event_count(events) {
+        if !ev_click(events, i) { continue }
+        let t = ev_t(events, i)
+        if open && t - last <= CLICK_GAP {
+            last = t
+            continue
+        }
+        if open { push_segment(mut out, start, last + HOLD) }
+        open = true
+        start = std.f64.max(0.0, t - LEAD)
+        last = t
+    }
+    if open { push_segment(mut out, start, last + HOLD) }
+    for i in 0..out.len() {
+        if out[i].end > duration { out[i].end = std.f64.max(out[i].start, duration) }
+    }
+    out
+}
+
+priv fn push_segment(mut out: Vec<Segment>, start: f64, end: f64) {
+    let n = out.len()
+    if n > 0 && start - out[n - 1].end <= MERGE_GAP {
+        out[n - 1].end = end
+        return
+    }
+    out.push(Segment { start, end })
+}
+
+priv fn in_segment(segs: [Segment], t: f64) -> bool {
+    for s in segs {
+        if t >= s.start && t <= s.end { return true }
+    }
+    false
+}
+
+/// Where the cursor was at time `t`, interpolating between events; `cursor` carries the search position.
+priv fn cursor_at(events: [f64], t: f64, mut cursor: u64) -> (f64, f64) {
+    let n = event_count(events)
+    if n == 0 { return (0.5, 0.5) }
+    while cursor + 1 < n && ev_t(events, cursor + 1) <= t { cursor += 1 }
+    let i = cursor
+    if t <= ev_t(events, 0) { return (ev_x(events, 0), ev_y(events, 0)) }
+    if i + 1 >= n { return (ev_x(events, i), ev_y(events, i)) }
+    let t0 = ev_t(events, i)
+    let t1 = ev_t(events, i + 1)
+    let a = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 }
+    (std.f64.lerp(ev_x(events, i), ev_x(events, i + 1), a), std.f64.lerp(ev_y(events, i), ev_y(events, i + 1), a))
+}
+
+/// A 1 -> 0 pulse after each click, for the click ripple.
+priv fn pulse_at(events: [f64], t: f64) -> f64 {
+    let best = 0.0
+    for i in 0..event_count(events) {
+        let et = ev_t(events, i)
+        if et > t { break }
+        if ev_click(events, i) {
+            best = std.f64.max(best, 1.0 - (t - et) / PULSE_SECONDS)
+        }
+    }
+    best
+}
+
+/// Keep a viewport of size 1/zoom centered on `c` inside the frame.
+pub fn clamp_center(c: f64, zoom: f64) -> f64 {
+    let half = 0.5 / std.f64.max(zoom, 1.0)
+    std.f64.clamp(c, half, 1.0 - half)
+}
+
+pub fn frame_count(o: Options) -> u64 {
+    if o.duration <= 0.0 || o.fps <= 0.0 { return 0 }
+    (o.duration * o.fps).to_u64() + 1
+}
+
+/// Fill `out` (frame_count(o) * FRAME_STRIDE values) with the camera track.
+pub fn plan(events: [f64], o: Options, mut out: [f64]) {
+    let frames = frame_count(o)
+    let segs = if o.auto_zoom { segments(events, o.duration) } else { [] }
+    let dt = 1.0 / o.fps
+    let start = cursor_at(events, 0.0, mut 0)
+    let cx = Spring { x: 0.5, v: 0.0 }
+    let cy = Spring { x: 0.5, v: 0.0 }
+    let z = Spring { x: 1.0, v: 0.0 }
+    let px = Spring { x: start.0, v: 0.0 }
+    let py = Spring { x: start.1, v: 0.0 }
+    let search: u64 = 0
+    for f in 0..frames {
+        if (f + 1) * FRAME_STRIDE > out.len() { break }
+        let t = f.to_f64() * dt
+        let raw = cursor_at(events, t, mut search)
+        if f > 0 {
+            px = px.step(raw.0, CURSOR_OMEGA, dt)
+            py = py.step(raw.1, CURSOR_OMEGA, dt)
+        }
+        let cur_x = if o.smooth_cursor { px.x } else { raw.0 }
+        let cur_y = if o.smooth_cursor { py.x } else { raw.1 }
+        let zoomed = in_segment(segs.view_of(), t)
+        let target_zoom = if zoomed { o.zoom } else { 1.0 }
+        let tx = if zoomed { clamp_center(cur_x, o.zoom) } else { 0.5 }
+        let ty = if zoomed { clamp_center(cur_y, o.zoom) } else { 0.5 }
+        if f > 0 {
+            z = z.step(target_zoom, CAMERA_OMEGA, dt)
+            cx = cx.step(tx, CAMERA_OMEGA, dt)
+            cy = cy.step(ty, CAMERA_OMEGA, dt)
+        }
+        let zoom = std.f64.max(z.x, 1.0)
+        let base = f * FRAME_STRIDE
+        out[base] = clamp_center(cx.x, zoom)
+        out[base + 1] = clamp_center(cy.x, zoom)
+        out[base + 2] = zoom
+        out[base + 3] = std.f64.clamp(cur_x, 0.0, 1.0)
+        out[base + 4] = std.f64.clamp(cur_y, 0.0, 1.0)
+        out[base + 5] = pulse_at(events, t)
+    }
+}
