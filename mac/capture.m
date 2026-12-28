@@ -48,6 +48,34 @@ static SCDisplay *sc_display(SCShareableContent *content, NSScreen *screen) {
     return content.displays.firstObject;
 }
 
+/// The normal windows of other apps, front to back (the window server's order; SCShareableContent's isn't).
+static NSArray<SCWindow *> *windows_front_to_back(SCShareableContent *content) {
+    NSMutableDictionary<NSNumber *, SCWindow *> *byID = [NSMutableDictionary dictionary];
+    pid_t me = NSProcessInfo.processInfo.processIdentifier;
+    for (SCWindow *w in content.windows) {
+        if (w.windowLayer != 0 || w.owningApplication.processID == me) continue;
+        if (w.frame.size.width < 40 || w.frame.size.height < 40) continue;
+        byID[@(w.windowID)] = w;
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    CFArrayRef info = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    for (NSDictionary *d in (__bridge NSArray *)info) {
+        SCWindow *w = byID[d[(id)kCGWindowNumber]];
+        if (w && [d[(id)kCGWindowAlpha] doubleValue] > 0.01) [out addObject:w];
+    }
+    if (info) CFRelease(info);
+    return out;
+}
+
+static MSTarget *window_target(SCWindow *w) {
+    MSTarget *t = [MSTarget new];
+    t.filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
+    t.sourceRect = CGRectNull;
+    t.globalRect = cg_to_cocoa(w.frame);
+    t.scale = t.filter.pointPixelScale > 0 ? t.filter.pointPixelScale : 2.0;
+    return t;
+}
+
 // ---- The picker overlay: hover-highlight a window, or drag out an area. ----
 
 @class MSPickerView;
@@ -58,6 +86,7 @@ static SCDisplay *sc_display(SCShareableContent *content, NSScreen *screen) {
 @property (copy) void (^done)(MSTarget *);
 @property NSRect selection;   // Cocoa global
 @property (strong) SCWindow *hovered;
+@property (strong) NSArray<SCWindow *> *stack;  // front to back
 - (void)finish:(MSTarget *)target;
 - (void)refresh;
 @end
@@ -134,14 +163,10 @@ static MSPicker *g_picker;
     (void)e;
     MSPicker *p = self.picker;
     if (p.kind == MSTargetWindow) {
+        [p refresh];
         SCWindow *w = p.hovered;
         if (!w) return;
-        MSTarget *t = [MSTarget new];
-        t.filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
-        t.sourceRect = CGRectNull;
-        t.globalRect = cg_to_cocoa(w.frame);
-        t.scale = t.filter.pointPixelScale ?: 2.0;
-        [p finish:t];
+        [p finish:window_target(w)];
         return;
     }
     self.anchor = NSEvent.mouseLocation;
@@ -221,11 +246,7 @@ static MSPicker *g_picker;
     if (self.kind == MSTargetWindow) {
         NSPoint m = NSEvent.mouseLocation;
         SCWindow *hit = nil;
-        pid_t me = NSProcessInfo.processInfo.processIdentifier;
-        // content.windows is front-to-back.
-        for (SCWindow *w in self.content.windows) {
-            if (w.windowLayer != 0 || !w.onScreen || w.owningApplication.processID == me) continue;
-            if (w.frame.size.width < 40 || w.frame.size.height < 40) continue;
+        for (SCWindow *w in self.stack) {
             if (NSPointInRect(m, cg_to_cocoa(w.frame))) { hit = w; break; }
         }
         self.hovered = hit;
@@ -261,6 +282,7 @@ void MSPickTarget(MSTargetKind kind, void (^done)(MSTarget *)) {
         MSPicker *p = [MSPicker new];
         p.kind = kind;
         p.content = content;
+        p.stack = windows_front_to_back(content);  // before our overlay goes up
         p.done = done;
         p.selection = NSZeroRect;
         g_picker = p;
@@ -468,3 +490,19 @@ void MSTakeScreenshot(MSTarget *target, void (^done)(CGImageRef, NSError *)) {
     });
 }
 @end
+
+// ---- Test hook: screenshot the frontmost window of another app, the way the picker does. ----
+
+void MSTestWindowCapture(void (^done)(CGImageRef _Nullable image, NSString *description)) {
+    with_content(^(SCShareableContent *content) {
+        NSArray *stack = content ? windows_front_to_back(content) : @[];
+        SCWindow *w = stack.firstObject;
+        if (!w) { done(NULL, [NSString stringWithFormat:@"no window (%lu shareable)", (unsigned long)content.windows.count]); return; }
+        MSTarget *t = window_target(w);
+        NSString *desc = [NSString stringWithFormat:@"%@ \"%@\" %.0fx%.0f @%.1fx", w.owningApplication.applicationName, w.title,
+                          w.frame.size.width, w.frame.size.height, t.scale];
+        MSTakeScreenshot(t, ^(CGImageRef image, NSError *error) {
+            done(image, image ? desc : [desc stringByAppendingFormat:@" FAILED: %@", error]);
+        });
+    });
+}

@@ -83,6 +83,7 @@ typedef NS_ENUM(NSInteger, MSTargetKind) { MSTargetDisplay, MSTargetWindow, MSTa
 
 /// Ask the person to pick what to capture. Calls back on the main thread with nil if cancelled.
 void MSPickTarget(MSTargetKind kind, void (^done)(MSTarget *_Nullable target));
+void MSTestWindowCapture(void (^done)(CGImageRef _Nullable image, NSString *description));
 void MSTakeScreenshot(MSTarget *target, void (^done)(CGImageRef _Nullable image, NSError *_Nullable error));
 
 @interface MSRecorder : NSObject

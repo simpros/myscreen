@@ -95,6 +95,20 @@ int32_t ms_dev_selftest_impl(const uint8_t *dir_bytes, size_t len) {
         CGImageRelease(still);
         if (![png writeToFile:[dir stringByAppendingPathComponent:@"still.png"] atomically:YES]) return 1;
 
+        if (getenv("MS_WINDOW_TEST")) {
+            __block BOOL finished = NO;
+            __block int rc = 0;
+            [NSApplication sharedApplication];
+            MSTestWindowCapture(^(CGImageRef image, NSString *desc) {
+                printf("window capture: %s\n", desc.UTF8String);
+                if (image) [MSPNGData(image) writeToFile:[dir stringByAppendingPathComponent:@"window-capture.png"] atomically:YES];
+                else rc = 9;
+                finished = YES;
+            });
+            while (!finished) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            return rc;
+        }
+
         // 1b. The SwiftUI windows and a marked-up export.
         {
             CGImageRef shot = synthetic_frame(1440, 900, 1.0);

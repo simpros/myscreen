@@ -43,7 +43,9 @@ blood build myscreen.main -o build/myscreen
 ./build/myscreen --selftest /tmp/ms          # render synthetic captures through the real pipeline
 ```
 
-`--selftest` needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and a marked-up export (`marked.png`), so you can check changes by eye.
+`MS_WINDOW_TEST=1` makes `--selftest` screenshot the frontmost window the way the picker does; it needs Screen Recording, so run it through the app: `open -W -n --env MS_WINDOW_TEST=1 ~/Applications/MyScreen.app --args --selftest /tmp/ms`.
+
+`--selftest` alone needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and a marked-up export (`marked.png`), so you can check changes by eye.
 
 The app icon is drawn in code: `xcrun swift scripts/make-icon.swift && iconutil -c icns build/AppIcon.iconset -o assets/AppIcon.icns`.
 
