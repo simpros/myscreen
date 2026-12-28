@@ -100,6 +100,9 @@ static NSView *glass_panel(NSView *content, CGFloat radius) {
 @property (strong) NSSegmentedControl *tools;
 @property (strong) NSButton *trash;
 @property (strong) NSView *frameSection;
+@property (strong) NSStackView *effectHost;
+@property (strong) MSAnnotation *toolTemplate;   // what new effects of the current tool look like
+@property (weak) MSAnnotation *shownEffect;
 @property BOOL pending;
 - (void)annotationsChanged;
 - (void)setTool:(MSTool)tool;
@@ -483,6 +486,8 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
         [sections addObject:MSFormSection(@"Camera", @"Zooms toward your clicks and follows the cursor.", @[
             MSFormRow(@"Auto zoom", nil, [self toggle:self.style.autoZoom action:@selector(setAutoZoom:)]),
             MSFormRow(@"Zoom", nil, [self slider:self.style.zoom min:1.2 max:3 action:@selector(setZoom:)]),
+            MSFormRow(@"Zoom speed", nil, [self slider:self.style.cameraSpeed min:1.5 max:14 action:@selector(setCameraSpeed:)]),
+            MSFormRow(@"Linger", @"How long it stays zoomed after a click", [self slider:self.style.hold min:0.3 max:5 action:@selector(setHold:)]),
         ])];
         [sections addObject:MSFormSection(@"Cursor", nil, @[
             MSFormRow(@"Show cursor", nil, [self toggle:self.style.showCursor action:@selector(setShowCursor:)]),
@@ -491,12 +496,11 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
             MSFormRow(@"Size", nil, [self slider:self.style.cursorScale min:0.6 max:3 action:@selector(setCursorScale:)]),
         ])];
     } else {
-        NSButton *clear = [NSButton buttonWithTitle:@"Remove All" target:self action:@selector(clearAnnotations:)];
-        clear.controlSize = NSControlSizeSmall;
-        [sections addObject:MSFormSection(@"Effects",
-            @"Pick Glass, Frost, Spotlight or Highlight in the bar under the image, then drag over the part you want to show off.", @[
-            MSFormRow(@"Effects on this image", nil, clear),
-        ])];
+        self.effectHost = [NSStackView new];
+        self.effectHost.orientation = NSUserInterfaceLayoutOrientationVertical;
+        self.effectHost.alignment = NSLayoutAttributeLeading;
+        [sections addObject:self.effectHost];
+        [self rebuildEffectSection];
     }
 
     NSButton *save = [NSButton buttonWithTitle:@"Save as Default" target:self action:@selector(saveDefault:)];
@@ -550,6 +554,8 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
 }
 - (void)setAutoZoom:(NSSwitch *)s { self.style.autoZoom = s.state == NSControlStateValueOn; [self restyle]; }
 - (void)setZoom:(NSSlider *)s { self.style.zoom = s.doubleValue; [self restyle]; }
+- (void)setCameraSpeed:(NSSlider *)s { self.style.cameraSpeed = s.doubleValue; [self restyle]; }
+- (void)setHold:(NSSlider *)s { self.style.hold = s.doubleValue; [self restyle]; }
 - (void)setShowCursor:(NSSwitch *)s { self.style.showCursor = s.state == NSControlStateValueOn; [self restyle]; }
 - (void)setSmooth:(NSSwitch *)s { self.style.smoothCursor = s.state == NSControlStateValueOn; [self restyle]; }
 - (void)setRipple:(NSSwitch *)s { self.style.ripple = s.state == NSControlStateValueOn; [self restyle]; }
@@ -558,6 +564,89 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
 // ---- Tools / annotations ----
 
 - (void)pickTool:(NSSegmentedControl *)c { [self setTool:c.selectedSegment]; }
+
+// ---- Effect inspector: the selected effect, or the look of new ones for the active tool. ----
+
+- (MSAnnotation *)effectTarget {
+    if (self.selected) return self.selected;
+    if (self.tool == MSToolSelect) return nil;
+    MSAnnotationKind kind = kind_for_tool(self.tool);
+    if (self.toolTemplate.kind != kind) self.toolTemplate = [MSAnnotation annotation:kind rect:CGRectZero];
+    return self.toolTemplate;
+}
+
+- (void)rebuildEffectSection {
+    if (!self.effectHost) return;
+    MSAnnotation *target = [self effectTarget];
+    self.shownEffect = target;
+    for (NSView *v in self.effectHost.arrangedSubviews.copy) [v removeFromSuperview];
+    NSView *section;
+    if (!target) {
+        NSButton *clear = [NSButton buttonWithTitle:@"Remove All" target:self action:@selector(clearAnnotations:)];
+        clear.controlSize = NSControlSizeSmall;
+        clear.enabled = self.annotations.count > 0;
+        section = MSFormSection(@"Effects",
+            @"Pick Glass, Frost, Spotlight or Highlight in the bar under the image, then drag over what you want to show off. Select an effect to tune it.", @[
+            MSFormRow(@"Effects on this image", [NSString stringWithFormat:@"%lu", (unsigned long)self.annotations.count], clear),
+        ]);
+    } else {
+        NSMutableArray *rows = [NSMutableArray array];
+        if (target.kind == MSAnnotateHighlight) {
+            NSPopUpButton *c = [NSPopUpButton new];
+            [c addItemsWithTitles:MSHighlightColorNames()];
+            [c selectItemAtIndex:target.color];
+            c.controlSize = NSControlSizeSmall;
+            c.target = self;
+            c.action = @selector(effectColor:);
+            [rows addObject:MSFormRow(@"Color", nil, c)];
+        }
+        for (const MSParam *p = MSAnnotationParams(target.kind); p->key; p++) {
+            NSSlider *s = [self slider:[[target valueForKey:p->key] doubleValue] min:p->min max:p->max action:@selector(effectParam:)];
+            s.identifier = p->key;
+            [rows addObject:MSFormRow(p->label, nil, s)];
+        }
+        NSButton *reset = [NSButton buttonWithTitle:@"Reset" target:self action:@selector(resetEffect:)];
+        reset.controlSize = NSControlSizeSmall;
+        [rows addObject:MSFormRow(@"Standard look", nil, reset)];
+        NSString *note = target == self.selected
+            ? @"Changes apply to the selected effect and to new ones of this kind."
+            : @"Drag over the image to add one with this look.";
+        section = MSFormSection(MSAnnotationName(target.kind), note, rows);
+    }
+    [self.effectHost addArrangedSubview:section];
+    [section.leadingAnchor constraintEqualToAnchor:self.effectHost.leadingAnchor].active = YES;
+    [section.trailingAnchor constraintEqualToAnchor:self.effectHost.trailingAnchor].active = YES;
+}
+
+- (void)effectParam:(NSSlider *)s {
+    MSAnnotation *t = [self effectTarget];
+    [t setValue:@(s.doubleValue) forKey:s.identifier];
+    [t saveAsKindDefault];
+    [self annotationsChanged];
+}
+
+- (void)effectColor:(NSPopUpButton *)p {
+    MSAnnotation *t = [self effectTarget];
+    t.color = p.indexOfSelectedItem;
+    [t saveAsKindDefault];
+    [self annotationsChanged];
+}
+
+- (void)resetEffect:(id)sender {
+    (void)sender;
+    MSAnnotation *t = [self effectTarget];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:[NSString stringWithFormat:@"effect.%ld", (long)t.kind]];
+    MSAnnotation *fresh = [MSAnnotation annotation:t.kind rect:t.rect];
+    if (t == self.selected) {
+        NSUInteger i = [self.annotations indexOfObject:t];
+        self.annotations[i] = fresh;
+        self.selected = fresh;
+    } else {
+        self.toolTemplate = fresh;
+    }
+    [self rebuildEffectSection];
+    [self annotationsChanged];
+}
 
 - (void)setTool:(MSTool)tool {
     _tool = tool;
@@ -584,6 +673,7 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
 
 - (void)annotationsChanged {
     self.trash.enabled = self.selected != nil;
+    if ([self effectTarget] != self.shownEffect || (!self.shownEffect && self.effectHost)) [self rebuildEffectSection];
     self.canvas.needsDisplay = YES;
     [self restyle];
 }

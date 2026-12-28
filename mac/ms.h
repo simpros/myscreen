@@ -31,6 +31,8 @@ int32_t ms_layout(double src_w, double src_h, double padding, double aspect, dou
 @property double aspect;          // width/height, 0 = auto
 @property BOOL autoZoom;
 @property double zoom;            // 1.2..3
+@property double cameraSpeed;     // spring stiffness, 1.5..14
+@property double hold;            // seconds zoomed after the last click
 @property BOOL smoothCursor;
 @property BOOL showCursor;
 @property double cursorScale;     // 0.5..3
@@ -142,8 +144,26 @@ typedef NS_ENUM(NSInteger, MSAnnotationKind) { MSAnnotateGlass = 1, MSAnnotateFr
 @interface MSAnnotation : NSObject <NSCopying>
 @property MSAnnotationKind kind;
 @property CGRect rect;  // normalized to the source image, top-left origin
+// Look. Which ones an effect uses: see MSAnnotationParams.
+@property double magnify;   // glass: lens magnification
+@property double blur;      // glass/frost: blur; spotlight: background blur (points)
+@property double radius;    // corner roundness, 0 (square) .. 1 (pill)
+@property double tint;      // glass: brightness; frost: whiteness; highlight: opacity
+@property double rim;       // edge light, 0..1
+@property double shadow;    // 0..1
+@property double dim;       // spotlight: how dark the rest gets
+@property double feather;   // spotlight: edge softness (points)
+@property NSInteger color;  // highlight: index into MSHighlightColors
+/// A new effect with the last look used for its kind.
 + (instancetype)annotation:(MSAnnotationKind)kind rect:(CGRect)rect;
+/// Remember this look for the next effect of the same kind.
+- (void)saveAsKindDefault;
 @end
+
+typedef struct { __unsafe_unretained NSString *key; __unsafe_unretained NSString *label; double min, max; } MSParam;
+/// The sliders an effect kind exposes, terminated by a {nil} entry.
+const MSParam *MSAnnotationParams(MSAnnotationKind kind);
+NSArray<NSString *> *MSHighlightColorNames(void);
 /// Draw annotations onto a source image. `scale` is source pixels per point (sizes rims, blurs, radii).
 CIImage *MSApplyAnnotations(CIImage *src, NSArray<MSAnnotation *> *annotations, double scale);
 NSString *MSAnnotationName(MSAnnotationKind kind);

@@ -11,7 +11,7 @@ pub fn plan_frame_count(duration: f64, fps: f64) -> u64 {
     myscreen.plan.frame_count(myscreen.plan.Options { duration, fps })
 }
 
-/// settings: duration, fps, zoom, auto_zoom (0/1), smooth_cursor (0/1).
+/// settings: duration, fps, zoom, auto_zoom (0/1), smooth_cursor (0/1), [camera_speed, hold].
 @export("ms_plan")
 pub fn plan(events: [f64], settings: [f64], mut out: [f64]) -> i32 {
     if settings.len() < 5 { return 1 }
@@ -21,6 +21,8 @@ pub fn plan(events: [f64], settings: [f64], mut out: [f64]) -> i32 {
         zoom: settings[2]
         auto_zoom: settings[3] > 0.5
         smooth_cursor: settings[4] > 0.5
+        camera_speed: if settings.len() > 5 { settings[5] } else { 5.0 }
+        hold: if settings.len() > 6 { settings[6] } else { 1.6 }
     }
     myscreen.plan.plan(events, o, mut out)
     0

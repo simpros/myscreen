@@ -18,21 +18,21 @@ __attribute__((weak)) int32_t ms_layout(double sw, double sh, double p, double a
 - (instancetype)init {
     if ((self = [super init])) {
         _backgroundEnabled = NO; _background = 0; _padding = 0.08; _radius = 0.025; _shadow = 0.6; _aspect = 0;
-        _autoZoom = YES; _zoom = 1.8; _smoothCursor = YES; _showCursor = YES; _cursorScale = 1.4; _ripple = YES;
+        _autoZoom = YES; _zoom = 1.8; _cameraSpeed = 5.0; _hold = 1.6; _smoothCursor = YES; _showCursor = YES; _cursorScale = 1.4; _ripple = YES;
     }
     return self;
 }
 - (id)copyWithZone:(NSZone *)zone {
     MSStyle *s = [[MSStyle allocWithZone:zone] init];
     s.backgroundEnabled = _backgroundEnabled; s.background = _background; s.padding = _padding; s.radius = _radius; s.shadow = _shadow; s.aspect = _aspect;
-    s.autoZoom = _autoZoom; s.zoom = _zoom; s.smoothCursor = _smoothCursor; s.showCursor = _showCursor;
+    s.autoZoom = _autoZoom; s.zoom = _zoom; s.cameraSpeed = _cameraSpeed; s.hold = _hold; s.smoothCursor = _smoothCursor; s.showCursor = _showCursor;
     s.cursorScale = _cursorScale; s.ripple = _ripple;
     return s;
 }
 
 static NSString *const kStyleKey = @"defaultStyle";
 static NSArray<NSString *> *style_keys(void) {
-    return @[@"backgroundEnabled", @"background", @"padding", @"radius", @"shadow", @"aspect", @"autoZoom", @"zoom",
+    return @[@"backgroundEnabled", @"background", @"padding", @"radius", @"shadow", @"aspect", @"autoZoom", @"zoom", @"cameraSpeed", @"hold",
              @"smoothCursor", @"showCursor", @"cursorScale", @"ripple"];
 }
 
@@ -268,9 +268,10 @@ no_cursor:
 NSData *MSPlanFrames(MSRecording *rec, MSStyle *style, double duration) {
     uint64_t n = ms_plan_frame_count(duration, MS_FPS);
     NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)n * MS_FRAME_STRIDE * sizeof(double)];
-    double settings[5] = {duration, MS_FPS, style.zoom, style.autoZoom ? 1 : 0, style.smoothCursor ? 1 : 0};
+    double settings[7] = {duration, MS_FPS, style.zoom, style.autoZoom ? 1 : 0, style.smoothCursor ? 1 : 0,
+                          style.cameraSpeed, style.hold};
     if (n > 0) {
-        ms_plan(rec.events.bytes, rec.events.length / sizeof(double), settings, 5,
+        ms_plan(rec.events.bytes, rec.events.length / sizeof(double), settings, 7,
                 out.mutableBytes, (size_t)n * MS_FRAME_STRIDE);
     }
     return out;

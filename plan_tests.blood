@@ -6,7 +6,7 @@ priv fn opts(duration: f64) -> Options { Options { duration, fps: 30.0 } }
 
 test "clicks close together share one zoom segment" {
     let ev: Vec<f64> = [1.0, 0.2, 0.2, 1.0, 2.0, 0.3, 0.3, 1.0, 10.0, 0.8, 0.8, 1.0]
-    let s = segments(ev.view_of(), 20.0)
+    let s = segments(ev.view_of(), 20.0, 1.6)
     assert s.len() == 2
     assert s[0].start == 0.4
     assert s[1].end == 11.6
@@ -14,12 +14,12 @@ test "clicks close together share one zoom segment" {
 
 test "nearby segments merge" {
     let ev: Vec<f64> = [1.0, 0.5, 0.5, 1.0, 4.2, 0.5, 0.5, 1.0]
-    assert segments(ev.view_of(), 20.0).len() == 1
+    assert segments(ev.view_of(), 20.0, 1.6).len() == 1
 }
 
 test "a segment never runs past the end" {
     let ev: Vec<f64> = [4.5, 0.5, 0.5, 1.0]
-    assert segments(ev.view_of(), 5.0)[0].end == 5.0
+    assert segments(ev.view_of(), 5.0, 1.6)[0].end == 5.0
 }
 
 test "the viewport stays inside the frame" {
@@ -50,4 +50,22 @@ test "without auto zoom the camera stays put" {
     for f in 0..frame_count(o) {
         assert out[f * FRAME_STRIDE + 2] == 1.0
     }
+}
+
+test "a longer hold keeps the camera zoomed longer" {
+    let ev: Vec<f64> = [1.0, 0.5, 0.5, 1.0]
+    assert segments(ev.view_of(), 20.0, 1.0)[0].end == 2.0
+    assert segments(ev.view_of(), 20.0, 4.0)[0].end == 5.0
+}
+
+test "a faster camera arrives sooner" {
+    let ev: Vec<f64> = [0.0, 0.9, 0.9, 0.0, 1.0, 0.9, 0.9, 1.0]
+    let slow = Options { duration: 3.0, fps: 30.0, camera_speed: 2.0 }
+    let fast = Options { duration: 3.0, fps: 30.0, camera_speed: 12.0 }
+    let a: Vec<f64> = Vec.filled(frame_count(slow) * FRAME_STRIDE, 0.0)
+    let b: Vec<f64> = Vec.filled(frame_count(fast) * FRAME_STRIDE, 0.0)
+    plan(ev.view_of(), slow, mut a)
+    plan(ev.view_of(), fast, mut b)
+    let at = 30 * FRAME_STRIDE + 2
+    assert b[at] > a[at]
 }

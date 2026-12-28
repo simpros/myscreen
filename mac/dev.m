@@ -105,6 +105,16 @@ int32_t ms_dev_selftest(const uint8_t *dir_bytes, size_t len) {
             NSData *apng = [MSSharedContext() PNGRepresentationOfImage:ao format:kCIFormatRGBA8 colorSpace:acs options:@{}];
             CGColorSpaceRelease(acs);
             [apng writeToFile:[dir stringByAppendingPathComponent:@"annotated.png"] atomically:YES];
+            // The same effects with non-default looks, to check the parameters take effect.
+            for (MSAnnotation *x in anns) {
+                x.magnify = 1.4; x.blur = x.kind == MSAnnotateFrost ? 50 : 3; x.radius = 1.0; x.tint = 0.5;
+                x.rim = 0.3; x.shadow = 1.0; x.dim = 0.85; x.feather = 20; x.color = 1;
+            }
+            CIImage *t = MSRender(MSApplyAnnotations([CIImage imageWithCGImage:shot], anns, 1.0), fancy, AL, NULL, 1.0);
+            CGColorSpaceRef tcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            [[MSSharedContext() PNGRepresentationOfImage:t format:kCIFormatRGBA8 colorSpace:tcs options:@{}]
+                writeToFile:[dir stringByAppendingPathComponent:@"annotated-tuned.png"] atomically:YES];
+            CGColorSpaceRelease(tcs);
 
             // The real windows, drawn to PNGs (they flash on screen briefly).
             [NSApplication sharedApplication];

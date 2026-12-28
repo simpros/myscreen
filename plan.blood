@@ -18,6 +18,10 @@ pub struct Options {
     zoom: f64 = 1.8
     auto_zoom: bool = true
     smooth_cursor: bool = true
+    /// Camera spring stiffness: higher moves faster.
+    camera_speed: f64 = 5.0
+    /// Seconds the camera stays zoomed after the last click.
+    hold: f64 = 1.6
 }
 
 /// A stretch of time the camera spends zoomed in.
@@ -31,12 +35,9 @@ pub struct Segment {
 priv const CLICK_GAP: f64 = 3.0
 // The camera starts moving this long before the first click, so it lands as the click happens.
 priv const LEAD: f64 = 0.6
-// It stays zoomed this long after the last click.
-priv const HOLD: f64 = 1.6
 // Segments closer than this merge, so the camera never bounces out and straight back in.
 priv const MERGE_GAP: f64 = 1.2
-// Spring stiffness (critically damped): camera feels heavy, cursor feels quick.
-priv const CAMERA_OMEGA: f64 = 5.0
+// Cursor spring stiffness (critically damped): quick, but never jittery.
 priv const CURSOR_OMEGA: f64 = 16.0
 priv const PULSE_SECONDS: f64 = 0.4
 
@@ -62,7 +63,8 @@ priv fn ev_y(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE + 2] }
 priv fn ev_click(events: [f64], i: u64) -> bool { events[i * EVENT_STRIDE + 3] > 0.5 }
 
 /// Group clicks into zoom segments. Events must be sorted by time.
-pub fn segments(events: [f64], duration: f64) -> Vec<Segment> {
+/// `hold`: seconds the camera stays zoomed after the last click of a group.
+pub fn segments(events: [f64], duration: f64, hold: f64) -> Vec<Segment> {
     let out: Vec<Segment> = []
     let open = false
     let start = 0.0
@@ -74,12 +76,12 @@ pub fn segments(events: [f64], duration: f64) -> Vec<Segment> {
             last = t
             continue
         }
-        if open { push_segment(mut out, start, last + HOLD) }
+        if open { push_segment(mut out, start, last + hold) }
         open = true
         start = std.f64.max(0.0, t - LEAD)
         last = t
     }
-    if open { push_segment(mut out, start, last + HOLD) }
+    if open { push_segment(mut out, start, last + hold) }
     for i in 0..out.len() {
         if out[i].end > duration { out[i].end = std.f64.max(out[i].start, duration) }
     }
@@ -143,8 +145,9 @@ pub fn frame_count(o: Options) -> u64 {
 /// Fill `out` (frame_count(o) * FRAME_STRIDE values) with the camera track.
 pub fn plan(events: [f64], o: Options, mut out: [f64]) {
     let frames = frame_count(o)
-    let segs = if o.auto_zoom { segments(events, o.duration) } else { [] }
+    let segs = if o.auto_zoom { segments(events, o.duration, std.f64.max(o.hold, 0.0)) } else { [] }
     let dt = 1.0 / o.fps
+    let omega = std.f64.clamp(o.camera_speed, 0.5, 30.0)
     let start = cursor_at(events, 0.0, mut 0)
     let cx = Spring { x: 0.5, v: 0.0 }
     let cy = Spring { x: 0.5, v: 0.0 }
@@ -167,9 +170,9 @@ pub fn plan(events: [f64], o: Options, mut out: [f64]) {
         let tx = if zoomed { clamp_center(cur_x, o.zoom) } else { 0.5 }
         let ty = if zoomed { clamp_center(cur_y, o.zoom) } else { 0.5 }
         if f > 0 {
-            z = z.step(target_zoom, CAMERA_OMEGA, dt)
-            cx = cx.step(tx, CAMERA_OMEGA, dt)
-            cy = cy.step(ty, CAMERA_OMEGA, dt)
+            z = z.step(target_zoom, omega, dt)
+            cx = cx.step(tx, omega, dt)
+            cy = cy.step(ty, omega, dt)
         }
         let zoom = std.f64.max(z.x, 1.0)
         let base = f * FRAME_STRIDE

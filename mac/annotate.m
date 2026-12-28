@@ -1,14 +1,53 @@
-// Screenshot annotations: liquid glass lenses, frosted panels, spotlights and highlighter marks.
+// Screenshot effects: liquid glass lenses, frosted panels, spotlights and highlighter marks.
+// Every look is a parameter on the annotation, so the inspector can tune each one.
 #import "ms.h"
 
+static NSArray<NSString *> *param_keys(void) {
+    return @[@"magnify", @"blur", @"radius", @"tint", @"rim", @"shadow", @"dim", @"feather", @"color"];
+}
+
+static NSDictionary *factory_defaults(MSAnnotationKind kind) {
+    switch (kind) {
+        case MSAnnotateGlass:
+            return @{@"magnify": @1.08, @"blur": @0.4, @"radius": @0.4, @"tint": @0.035, @"rim": @0.95, @"shadow": @0.6};
+        case MSAnnotateFrost:
+            return @{@"blur": @24, @"radius": @0.4, @"tint": @0.22, @"rim": @0.7, @"shadow": @0.45};
+        case MSAnnotateSpotlight:
+            return @{@"blur": @1.5, @"radius": @0.25, @"rim": @0.75, @"dim": @0.62, @"feather": @1.2};
+        case MSAnnotateHighlight:
+            return @{@"radius": @0.15, @"tint": @1.0, @"color": @0};
+    }
+    return @{};
+}
+
+static NSString *defaults_key(MSAnnotationKind kind) { return [NSString stringWithFormat:@"effect.%ld", (long)kind]; }
+
 @implementation MSAnnotation
+
 + (instancetype)annotation:(MSAnnotationKind)kind rect:(CGRect)rect {
     MSAnnotation *a = [MSAnnotation new];
     a.kind = kind;
     a.rect = rect;
+    NSMutableDictionary *look = [factory_defaults(kind) mutableCopy];
+    NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:defaults_key(kind)];
+    for (NSString *k in saved) if (look[k] && [saved[k] isKindOfClass:NSNumber.class]) look[k] = saved[k];
+    [a setValuesForKeysWithDictionary:look];
     return a;
 }
-- (id)copyWithZone:(NSZone *)zone { return [MSAnnotation annotation:self.kind rect:self.rect]; }
+
+- (void)saveAsKindDefault {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (NSString *k in factory_defaults(self.kind)) d[k] = [self valueForKey:k];
+    [NSUserDefaults.standardUserDefaults setObject:d forKey:defaults_key(self.kind)];
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    MSAnnotation *a = [[MSAnnotation allocWithZone:zone] init];
+    a.kind = self.kind;
+    a.rect = self.rect;
+    [a setValuesForKeysWithDictionary:[self dictionaryWithValuesForKeys:param_keys()]];
+    return a;
+}
 @end
 
 NSString *MSAnnotationName(MSAnnotationKind kind) {
@@ -20,6 +59,32 @@ NSString *MSAnnotationName(MSAnnotationKind kind) {
     }
     return @"";
 }
+
+const MSParam *MSAnnotationParams(MSAnnotationKind kind) {
+    static const MSParam glass[] = {
+        {@"magnify", @"Magnification", 1.0, 1.6}, {@"blur", @"Blur", 0, 12}, {@"tint", @"Brightness", -0.2, 0.3},
+        {@"radius", @"Roundness", 0, 1}, {@"rim", @"Edge light", 0, 1}, {@"shadow", @"Shadow", 0, 1}, {nil, nil, 0, 0}};
+    static const MSParam frost[] = {
+        {@"blur", @"Blur", 4, 60}, {@"tint", @"Frost", 0, 0.6}, {@"radius", @"Roundness", 0, 1},
+        {@"rim", @"Edge light", 0, 1}, {@"shadow", @"Shadow", 0, 1}, {nil, nil, 0, 0}};
+    static const MSParam spot[] = {
+        {@"dim", @"Dim", 0.1, 0.95}, {@"blur", @"Background blur", 0, 20}, {@"feather", @"Feather", 0, 30},
+        {@"radius", @"Roundness", 0, 1}, {@"rim", @"Edge light", 0, 1}, {nil, nil, 0, 0}};
+    static const MSParam mark[] = {
+        {@"tint", @"Opacity", 0.2, 1}, {@"radius", @"Roundness", 0, 1}, {nil, nil, 0, 0}};
+    switch (kind) {
+        case MSAnnotateGlass: return glass;
+        case MSAnnotateFrost: return frost;
+        case MSAnnotateSpotlight: return spot;
+        case MSAnnotateHighlight: return mark;
+    }
+    return mark;
+}
+
+NSArray<NSString *> *MSHighlightColorNames(void) { return @[@"Yellow", @"Green", @"Pink", @"Blue", @"Orange"]; }
+static const double kMarkColors[][3] = {{1.0, 0.86, 0.18}, {0.55, 0.92, 0.45}, {1.0, 0.55, 0.78}, {0.45, 0.75, 1.0}, {1.0, 0.65, 0.25}};
+
+// ---- Core Image helpers ----
 
 static CIColor *col(double r, double g, double b, double a) {
     static CGColorSpaceRef cs;
@@ -56,8 +121,12 @@ static CIImage *gradient(CGPoint p0, CGPoint p1, CIColor *a, CIColor *b, CGRect 
     return [f.outputImage imageByCroppingToRect:crop];
 }
 
+static CIImage *blurred(CIImage *img, double sigma) {
+    return sigma > 0.05 ? [img imageByApplyingGaussianBlurWithSigma:sigma] : img;
+}
+
 static CIImage *soft_shadow(CGRect r, double radius, double alpha, double blur, double drop, CGRect canvas) {
-    return [[[rounded(r, radius, col(0, 0, 0, alpha)) imageByApplyingGaussianBlurWithSigma:blur]
+    return [[blurred(rounded(r, radius, col(0, 0, 0, alpha)), blur)
         imageByApplyingTransform:CGAffineTransformMakeTranslation(0, -drop)] imageByCroppingToRect:canvas];
 }
 
@@ -68,51 +137,61 @@ static CIImage *rim(CGRect r, double radius, double width, double bright, double
     return masked(light, ring(r, radius, width));
 }
 
-static double radius_for(CGRect r, double k) { return fmin(fmin(r.size.width, r.size.height) * 0.22, 22 * k); }
+static double corner(CGRect r, double roundness) { return roundness * fmin(r.size.width, r.size.height) / 2; }
 
-static CIImage *glass(CIImage *base, CIImage *source, CGRect r, double k, CGRect canvas) {
-    double radius = radius_for(r, k);
+static CGAffineTransform scale_about(CGPoint c, double s) {
+    return CGAffineTransformTranslate(CGAffineTransformScale(CGAffineTransformMakeTranslation(c.x, c.y), s, s), -c.x, -c.y);
+}
+
+// ---- Effects ----
+
+static CIImage *glass(CIImage *base, MSAnnotation *a, CGRect r, double k, CGRect canvas) {
+    double radius = corner(r, a.radius);
     CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
-    // The lens: what's underneath, magnified a touch and brightened.
-    CGAffineTransform mag = CGAffineTransformTranslate(CGAffineTransformScale(CGAffineTransformMakeTranslation(c.x, c.y), 1.08, 1.08), -c.x, -c.y);
-    CIImage *lens = [[[source imageByClampingToExtent] imageByApplyingTransform:mag] imageByApplyingGaussianBlurWithSigma:0.4 * k];
+    CIImage *src = [base imageByClampingToExtent];
+    // The lens: what's underneath, magnified and brightened.
+    CIImage *lens = blurred([src imageByApplyingTransform:scale_about(c, a.magnify)], a.blur * k);
     lens = [lens imageByApplyingFilter:@"CIColorControls" withInputParameters:@{
-        kCIInputSaturationKey: @1.15, kCIInputBrightnessKey: @0.035, kCIInputContrastKey: @1.03}];
+        kCIInputSaturationKey: @1.15, kCIInputBrightnessKey: @(a.tint), kCIInputContrastKey: @1.03}];
     lens = masked([lens imageByCroppingToRect:r], rounded(r, radius, col(1, 1, 1, 1)));
     // Edge refraction: a thin band along the edge, bent further outward.
-    CGAffineTransform bend = CGAffineTransformTranslate(CGAffineTransformScale(CGAffineTransformMakeTranslation(c.x, c.y), 1.16, 1.16), -c.x, -c.y);
-    CIImage *edge = [[[source imageByClampingToExtent] imageByApplyingTransform:bend] imageByApplyingGaussianBlurWithSigma:1.2 * k];
+    double bend = 1.0 + (a.magnify - 1.0) * 2.0 + 0.02;
+    CIImage *edge = blurred([src imageByApplyingTransform:scale_about(c, bend)], (a.blur + 0.8) * k);
     edge = masked([edge imageByCroppingToRect:r], ring(r, radius, 5 * k));
-    // A sheen across the top.
+    CIImage *mask = rounded(r, radius, col(1, 1, 1, 1));
     CIImage *sheen = masked(gradient(CGPointMake(0, CGRectGetMaxY(r)), CGPointMake(0, CGRectGetMaxY(r) - r.size.height * 0.5),
-                                     col(1, 1, 1, 0.20), col(1, 1, 1, 0), r),
-                            rounded(r, radius, col(1, 1, 1, 1)));
-    // A soft inner shade at the bottom edge gives it thickness.
+                                     col(1, 1, 1, 0.21 * a.rim), col(1, 1, 1, 0), r), mask);
     CIImage *shade = masked(gradient(CGPointMake(0, CGRectGetMinY(r)), CGPointMake(0, CGRectGetMinY(r) + 10 * k),
-                                     col(0, 0, 0, 0.10), col(0, 0, 0, 0), r),
-                            rounded(r, radius, col(1, 1, 1, 1)));
-    CIImage *out = [soft_shadow(r, radius, 0.32, 14 * k, 6 * k, canvas) imageByCompositingOverImage:base];
+                                     col(0, 0, 0, 0.10), col(0, 0, 0, 0), r), mask);
+    CIImage *out = base;
+    if (a.shadow > 0.01) out = [soft_shadow(r, radius, 0.5 * a.shadow, 14 * k, 6 * k, canvas) imageByCompositingOverImage:out];
     out = [lens imageByCompositingOverImage:out];
     out = [edge imageByCompositingOverImage:out];
     out = [sheen imageByCompositingOverImage:out];
     out = [shade imageByCompositingOverImage:out];
-    out = [rim(r, radius, 1.3 * k, 0.95, 0.18) imageByCompositingOverImage:out];
+    if (a.rim > 0.01) out = [rim(r, radius, 1.3 * k, a.rim, 0.19 * a.rim) imageByCompositingOverImage:out];
     return out;
 }
 
-static CIImage *frost(CIImage *base, CIImage *source, CGRect r, double k, CGRect canvas) {
-    double radius = radius_for(r, k);
-    CIImage *blur = [[[source imageByClampingToExtent] imageByApplyingGaussianBlurWithSigma:24 * k]
-        imageByApplyingFilter:@"CIColorControls" withInputParameters:@{kCIInputSaturationKey: @1.6, kCIInputBrightnessKey: @0.06}];
-    CIImage *tint = [[CIImage imageWithColor:col(1, 1, 1, 0.22)] imageByCroppingToRect:r];
+static CIImage *frost(CIImage *base, MSAnnotation *a, CGRect r, double k, CGRect canvas) {
+    double radius = corner(r, a.radius);
+    CIImage *blur = [blurred([base imageByClampingToExtent], a.blur * k)
+        imageByApplyingFilter:@"CIColorControls" withInputParameters:@{kCIInputSaturationKey: @1.6, kCIInputBrightnessKey: @0.04}];
+    CIImage *tint = [[CIImage imageWithColor:col(1, 1, 1, a.tint)] imageByCroppingToRect:r];
     CIImage *panel = masked([[tint imageByCompositingOverImage:blur] imageByCroppingToRect:r], rounded(r, radius, col(1, 1, 1, 1)));
-    CIImage *out = [soft_shadow(r, radius, 0.22, 16 * k, 6 * k, canvas) imageByCompositingOverImage:base];
+    CIImage *out = base;
+    if (a.shadow > 0.01) out = [soft_shadow(r, radius, 0.5 * a.shadow, 16 * k, 6 * k, canvas) imageByCompositingOverImage:out];
     out = [panel imageByCompositingOverImage:out];
-    return [rim(r, radius, 1.0 * k, 0.7, 0.15) imageByCompositingOverImage:out];
+    if (a.rim > 0.01) out = [rim(r, radius, 1.0 * k, a.rim, 0.2 * a.rim) imageByCompositingOverImage:out];
+    return out;
 }
 
-static CIImage *highlight(CIImage *base, CGRect r, double k) {
-    CIImage *mark = rounded(r, 4 * k, col(1.0, 0.86, 0.18, 1));
+static CIImage *highlight(CIImage *base, MSAnnotation *a, CGRect r) {
+    NSInteger i = MAX(0, MIN((NSInteger)(sizeof kMarkColors / sizeof kMarkColors[0]) - 1, a.color));
+    // Fade toward white, which multiplies to "no change".
+    double t = a.tint;
+    CIImage *mark = rounded(r, corner(r, a.radius), col(1 - t * (1 - kMarkColors[i][0]), 1 - t * (1 - kMarkColors[i][1]),
+                                                        1 - t * (1 - kMarkColors[i][2]), 1));
     return [mark imageByApplyingFilter:@"CIMultiplyBlendMode" withInputParameters:@{kCIInputBackgroundImageKey: base}];
 }
 
@@ -127,28 +206,31 @@ CIImage *MSApplyAnnotations(CIImage *src, NSArray<MSAnnotation *> *annotations, 
                                          n.size.width * W, n.size.height * H));
     };
 
-    // Spotlights first: everything outside them dims.
+    // Spotlights first: everything outside them dims. The strongest settings win.
     CIImage *holes = nil;
+    double dim = 0, bg_blur = 0;
     for (MSAnnotation *a in annotations) {
         if (a.kind != MSAnnotateSpotlight) continue;
         CGRect r = px(a);
-        CIImage *hole = rounded(r, radius_for(r, k) * 0.6, col(1, 1, 1, 1));
+        CIImage *hole = blurred(rounded(r, corner(r, a.radius), col(1, 1, 1, 1)), a.feather * k);
         holes = holes ? [hole imageByCompositingOverImage:holes] : hole;
+        dim = fmax(dim, a.dim);
+        bg_blur = fmax(bg_blur, a.blur);
     }
     CIImage *out = src;
     if (holes) {
-        CIImage *dim = [src imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
-            @"inputRVector": [CIVector vectorWithX:0.38 Y:0 Z:0 W:0],
-            @"inputGVector": [CIVector vectorWithX:0 Y:0.38 Z:0 W:0],
-            @"inputBVector": [CIVector vectorWithX:0 Y:0 Z:0.40 W:0]}];
-        dim = [dim imageByApplyingGaussianBlurWithSigma:1.5 * k];
-        CIImage *mask = [[holes imageByApplyingGaussianBlurWithSigma:1.2 * k] imageByCroppingToRect:canvas];
+        double keep = 1.0 - dim;
+        CIImage *dark = [src imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
+            @"inputRVector": [CIVector vectorWithX:keep Y:0 Z:0 W:0],
+            @"inputGVector": [CIVector vectorWithX:0 Y:keep Z:0 W:0],
+            @"inputBVector": [CIVector vectorWithX:0 Y:0 Z:keep * 1.04 W:0]}];
+        dark = [blurred([dark imageByClampingToExtent], bg_blur * k) imageByCroppingToRect:canvas];
         out = [[src imageByApplyingFilter:@"CIBlendWithAlphaMask" withInputParameters:@{
-            kCIInputBackgroundImageKey: [dim imageByCroppingToRect:canvas], kCIInputMaskImageKey: mask}] imageByCroppingToRect:canvas];
+            kCIInputBackgroundImageKey: dark, kCIInputMaskImageKey: [holes imageByCroppingToRect:canvas]}] imageByCroppingToRect:canvas];
         for (MSAnnotation *a in annotations) {
-            if (a.kind != MSAnnotateSpotlight) continue;
+            if (a.kind != MSAnnotateSpotlight || a.rim < 0.01) continue;
             CGRect r = px(a);
-            out = [rim(r, radius_for(r, k) * 0.6, 1.2 * k, 0.75, 0.25) imageByCompositingOverImage:out];
+            out = [rim(r, corner(r, a.radius), 1.2 * k, a.rim, 0.3 * a.rim) imageByCompositingOverImage:out];
         }
     }
 
@@ -156,9 +238,9 @@ CIImage *MSApplyAnnotations(CIImage *src, NSArray<MSAnnotation *> *annotations, 
         CGRect r = px(a);
         if (r.size.width < 2 || r.size.height < 2) continue;
         switch (a.kind) {
-            case MSAnnotateGlass: out = glass(out, out, r, k, canvas); break;
-            case MSAnnotateFrost: out = frost(out, out, r, k, canvas); break;
-            case MSAnnotateHighlight: out = highlight(out, r, k); break;
+            case MSAnnotateGlass: out = glass(out, a, r, k, canvas); break;
+            case MSAnnotateFrost: out = frost(out, a, r, k, canvas); break;
+            case MSAnnotateHighlight: out = highlight(out, a, r); break;
             case MSAnnotateSpotlight: break;
         }
     }
