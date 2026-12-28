@@ -1,15 +1,25 @@
 // Style, recordings, and the one rendering pipeline shared by preview and export.
 #import "ms.h"
 
-// ---- Weak defaults for the Blood exports, so test binaries (which don't keep exports) link. ----
-__attribute__((weak)) uint64_t ms_plan_frame_count(double duration, double fps) {
-    (void)duration; (void)fps; return 0;
+#import <dlfcn.h>
+
+// ---- The Blood core (main.blood exports), found in the main executable at runtime. ----
+static void *blood(const char *name) { return dlsym(RTLD_MAIN_ONLY, name); }
+
+uint64_t MSCorePlanFrameCount(double duration, double fps) {
+    static uint64_t (*f)(double, double);
+    if (!f) f = (uint64_t (*)(double, double))blood("ms_plan_frame_count");
+    return f ? f(duration, fps) : 0;
 }
-__attribute__((weak)) int32_t ms_plan(const double *e, size_t ne, const double *s, size_t ns, double *o, size_t no) {
-    (void)e; (void)ne; (void)s; (void)ns; (void)o; (void)no; return 1;
+int32_t MSCorePlan(const double *e, size_t ne, const double *s, size_t ns, double *o, size_t no) {
+    static int32_t (*f)(const double *, size_t, const double *, size_t, double *, size_t);
+    if (!f) f = (int32_t (*)(const double *, size_t, const double *, size_t, double *, size_t))blood("ms_plan");
+    return f ? f(e, ne, s, ns, o, no) : 1;
 }
-__attribute__((weak)) int32_t ms_layout(double sw, double sh, double p, double a, double ow, double *o, size_t no) {
-    (void)sw; (void)sh; (void)p; (void)a; (void)ow; (void)o; (void)no; return 1;
+int32_t MSCoreLayout(double sw, double sh, double p, double a, double ow, double *o, size_t no) {
+    static int32_t (*f)(double, double, double, double, double, double *, size_t);
+    if (!f) f = (int32_t (*)(double, double, double, double, double, double *, size_t))blood("ms_layout");
+    return f ? f(sw, sh, p, a, ow, o, no) : 1;
 }
 
 // ---- Style ----
@@ -62,6 +72,12 @@ static const MSBackground kBackgrounds[] = {
     {@"Graphite", 0.10, 0.11, 0.14, 0.32, 0.34, 0.40},
     {@"Cloud",    0.94, 0.95, 0.97, 0.78, 0.82, 0.88},
 };
+NSString *MSBackgroundName(NSInteger i) { return MSBackgroundAt(i).name; }
+void MSBackgroundColors(NSInteger i, double out[6]) {
+    MSBackground b = MSBackgroundAt(i);
+    double v[6] = {b.r0, b.g0, b.b0, b.r1, b.g1, b.b1};
+    memcpy(out, v, sizeof v);
+}
 NSInteger MSBackgroundCount(void) { return (NSInteger)(sizeof kBackgrounds / sizeof kBackgrounds[0]); }
 MSBackground MSBackgroundAt(NSInteger i) {
     if (i < 0 || i >= MSBackgroundCount()) i = 0;
@@ -122,7 +138,7 @@ MSLayout MSComputeLayout(CGSize src, MSStyle *style, double out_w) {
     MSLayout l;
     double padding = style.backgroundEnabled ? style.padding : 0;
     double aspect = style.backgroundEnabled ? style.aspect : 0;
-    if (ms_layout(src.width, src.height, padding, aspect, out_w, o, 6) != 0) {
+    if (MSCoreLayout(src.width, src.height, padding, aspect, out_w, o, 6) != 0) {
         // Only reached when the Blood core isn't linked (tests); fill the canvas.
         l = (MSLayout){out_w, round(out_w * src.height / src.width), 0, 0, out_w, round(out_w * src.height / src.width)};
         return l;
@@ -266,12 +282,12 @@ no_cursor:
 }
 
 NSData *MSPlanFrames(MSRecording *rec, MSStyle *style, double duration) {
-    uint64_t n = ms_plan_frame_count(duration, MS_FPS);
+    uint64_t n = MSCorePlanFrameCount(duration, MS_FPS);
     NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)n * MS_FRAME_STRIDE * sizeof(double)];
     double settings[7] = {duration, MS_FPS, style.zoom, style.autoZoom ? 1 : 0, style.smoothCursor ? 1 : 0,
                           style.cameraSpeed, style.hold};
     if (n > 0) {
-        ms_plan(rec.events.bytes, rec.events.length / sizeof(double), settings, 7,
+        MSCorePlan(rec.events.bytes, rec.events.length / sizeof(double), settings, 7,
                 out.mutableBytes, (size_t)n * MS_FRAME_STRIDE);
     }
     return out;

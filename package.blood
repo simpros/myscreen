@@ -1,5 +1,7 @@
 /// myscreen: polished screenshots and screen recordings for macOS.
-/// Blood owns the logic (camera planning, layout); `mac/*.m` is the native AppKit/ScreenCaptureKit shell.
+/// Blood owns the logic (camera planning, layout) and the executable. The interface (SwiftUI, ui/) and the
+/// capture/render engine (mac/*.m) are built into libMyScreenUI.dylib by scripts/build-ui.sh, which
+/// mac/shim.c loads at launch.
 Package {
     name: "myscreen"
     version: "0.1.0"
@@ -7,22 +9,9 @@ Package {
     ffi: Ffi {
         symbols: ["ms_*"]
         macos: Link {
-            c_sources: ["mac/app.m", "mac/capture.m", "mac/editor.m", "mac/render.m", "mac/settings.m", "mac/form.m", "mac/shortcut.m", "mac/annotate.m", "mac/dev.m"]
+            c_sources: ["mac/shim.c"]
             include_dirs: ["mac"]
-            c_flags: ["-fobjc-arc", "-Wall", "-Wno-unused-parameter"]
-            frameworks: [
-                "AppKit",
-                "AVFoundation",
-                "AVKit",
-                "Carbon",
-                "CoreImage",
-                "CoreMedia",
-                "CoreVideo",
-                "QuartzCore",
-                "ServiceManagement",
-                "ScreenCaptureKit",
-                "UniformTypeIdentifiers",
-            ]
+            frameworks: []
         }
     }
 }

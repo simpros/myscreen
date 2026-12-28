@@ -10,12 +10,14 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// ---- Blood exports (main.blood). Weak defaults live in render.m so test binaries link. ----
-uint64_t ms_plan_frame_count(double duration, double fps);
-int32_t ms_plan(const double *events, size_t n_events, const double *settings, size_t n_settings,
-                double *out, size_t n_out);
-int32_t ms_layout(double src_w, double src_h, double padding, double aspect, double out_w,
-                  double *out, size_t n_out);
+@class MSAnnotation;
+
+// ---- The Blood core (main.blood exports), resolved in the main executable at runtime. ----
+uint64_t MSCorePlanFrameCount(double duration, double fps);
+int32_t MSCorePlan(const double *events, size_t n_events, const double *settings, size_t n_settings,
+                   double *out, size_t n_out);
+int32_t MSCoreLayout(double src_w, double src_h, double padding, double aspect, double out_w,
+                     double *out, size_t n_out);
 
 #define MS_EVENT_STRIDE 4
 #define MS_FRAME_STRIDE 6
@@ -46,6 +48,9 @@ int32_t ms_layout(double src_w, double src_h, double padding, double aspect, dou
 typedef struct { NSString *name; double r0, g0, b0, r1, g1, b1; } MSBackground;
 NSInteger MSBackgroundCount(void);
 MSBackground MSBackgroundAt(NSInteger i);
+NSString *MSBackgroundName(NSInteger i);
+/// The gradient: r0 g0 b0 r1 g1 b1.
+void MSBackgroundColors(NSInteger i, double out[_Nonnull 6]);
 
 // ---- A finished recording: the movie plus the cursor track. ----
 @interface MSRecording : NSObject
@@ -90,26 +95,31 @@ void MSTakeScreenshot(MSTarget *target, void (^done)(CGImageRef _Nullable image,
 - (void)stop;
 @end
 
-// ---- Editor. ----
-void MSOpenImageEditor(CGImageRef image, double pixel_scale);
-void MSOpenRecordingEditor(MSRecording *rec);
-
 /// A screenshot as the editor works on it: at least Retina density, so effects stay crisp.
 /// Low-density captures are upscaled (Lanczos); returns the image, its size and its pixels per point.
 CIImage *MSWorkImage(CGImageRef image, double pixel_scale, CGSize *size, double *work_scale);
-/// The styled PNG for a screenshot, as the editor would export it.
+/// The styled PNG for a screenshot with the default look (no effects).
 NSData *MSStyledPNG(CGImageRef image, double pixel_scale, MSStyle *style);
+/// A screenshot rendered `out_w` pixels wide with its effects. Glass is left out when `skip_glass`
+/// (the UI draws real Liquid Glass over it instead). Returns the image; fills `layout`.
+CGImageRef _Nullable MSRenderStill(CGImageRef image, double pixel_scale, NSArray<MSAnnotation *> *annotations,
+                                   MSStyle *style, double out_w, BOOL skip_glass, MSLayout *_Nullable layout) CF_RETURNS_RETAINED;
+/// The full-size output width for a screenshot in this style.
+double MSStillExportWidth(CGImageRef image, double pixel_scale, MSStyle *style);
+NSData *MSPNGData(CGImageRef image);
+/// Export a styled recording as MP4. `progress` and `done` run on the main thread.
+AVAssetExportSession *MSExportMovie(MSRecording *rec, AVAsset *asset, AVAssetTrack *track, MSStyle *style, double width,
+                                    NSURL *url, void (^done)(NSError *_Nullable error, BOOL cancelled));
+void MSOpenRecordingAsset(MSRecording *rec, void (^done)(AVURLAsset *_Nullable asset, AVAssetTrack *_Nullable track, NSError *_Nullable error));
 
-// ---- Settings (settings.m). ----
+// ---- Settings (prefs.m). ----
 typedef NS_ENUM(NSInteger, MSAfterScreenshot) { MSAfterOpenEditor, MSAfterCopy, MSAfterSave };
 MSAfterScreenshot MSPrefAfterScreenshot(void);
 NSInteger MSPrefCountdown(void);  // seconds, 0 = off
 BOOL MSPrefPlaySound(void);
-void MSShowSettings(void);
 /// Posted when a setting that the app shell reflects (shortcuts) changes.
 extern NSNotificationName const MSSettingsChanged;
-/// Posted with @YES while a shortcut field is recording (global hotkeys pause), @NO after.
-extern NSNotificationName const MSShortcutRecording;
+
 
 // ---- Shortcuts (shortcut.m). ----
 typedef NS_ENUM(NSInteger, MSAction) {
@@ -130,17 +140,12 @@ NSString *MSActionTitle(MSAction action);
 NSString *MSShortcutLabel(MSShortcut s);
 /// For NSMenuItem: the key equivalent ("" if it has none) and its modifier flags.
 NSString *MSShortcutMenuKey(MSShortcut s, NSEventModifierFlags *flags);
-/// A click-to-record shortcut field, like System Settings' keyboard shortcuts.
-@interface MSShortcutField : NSControl
-@property (nonatomic) MSAction shortcutAction;
-@end
-
-// ---- Native form building blocks (form.m), in the System Settings style. ----
-NSView *MSFormSection(NSString *_Nullable title, NSString *_Nullable footnote, NSArray<NSView *> *rows);
-NSView *MSFormRow(NSString *label, NSString *_Nullable detail, NSView *_Nullable control);
-NSView *MSFormFullRow(NSView *content);
-NSScrollView *MSFormPage(NSArray<NSView *> *sections, CGFloat inset);
-NSImage *MSSettingsIcon(NSString *symbol, NSColor *color, CGFloat size);
+/// The shortcut a key press means; `valid` is NO when it needs a modifier it lacks.
+MSShortcut MSShortcutFromEvent(NSEvent *e, BOOL *valid);
+/// Global hotkeys (Carbon). `handler` runs on the main thread. Register again after changes.
+void MSHotkeysInstall(void (^handler)(MSAction action));
+void MSHotkeysRegister(void);
+void MSHotkeysPause(void);
 
 // ---- Annotations (annotate.m). ----
 typedef NS_ENUM(NSInteger, MSAnnotationKind) { MSAnnotateGlass = 1, MSAnnotateFrost, MSAnnotateSpotlight, MSAnnotateHighlight };
@@ -158,22 +163,22 @@ typedef NS_ENUM(NSInteger, MSAnnotationKind) { MSAnnotateGlass = 1, MSAnnotateFr
 @property double dim;       // spotlight: how dark the rest gets
 @property double feather;   // spotlight: edge softness (points)
 @property NSInteger color;  // highlight: index into MSHighlightColors
+@property NSInteger variant; // glass: 0 clear, 1 regular (real Liquid Glass, drawn by the UI)
 /// A new effect with the last look used for its kind.
 + (instancetype)annotation:(MSAnnotationKind)kind rect:(CGRect)rect;
 /// Remember this look for the next effect of the same kind.
 - (void)saveAsKindDefault;
 @end
 
-typedef struct { __unsafe_unretained NSString *key; __unsafe_unretained NSString *label; double min, max; } MSParam;
-/// The sliders an effect kind exposes, terminated by a {nil} entry.
-const MSParam *MSAnnotationParams(MSAnnotationKind kind);
+/// The sliders an effect kind exposes: dictionaries with "key", "label", "min", "max".
+NSArray<NSDictionary *> *MSAnnotationParamList(MSAnnotationKind kind);
 NSArray<NSString *> *MSHighlightColorNames(void);
 /// Draw annotations onto a source image. `scale` is source pixels per point (sizes rims, blurs, radii).
 CIImage *MSApplyAnnotations(CIImage *src, NSArray<MSAnnotation *> *annotations, double scale);
 NSString *MSAnnotationName(MSAnnotationKind kind);
 
-// ---- App helpers. ----
-void MSEditorsChanged(void);
+// ---- App helpers (prefs.m). ----
+NSString *MSScreenshotName(void);
 NSString *MSCaptureFolder(void);
 void MSShowError(NSString *title, NSError *_Nullable error);
 

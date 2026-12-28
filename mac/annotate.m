@@ -3,13 +3,13 @@
 #import "ms.h"
 
 static NSArray<NSString *> *param_keys(void) {
-    return @[@"liquid", @"magnify", @"blur", @"radius", @"tint", @"rim", @"shadow", @"dim", @"feather", @"color"];
+    return @[@"liquid", @"magnify", @"blur", @"radius", @"tint", @"rim", @"shadow", @"dim", @"feather", @"color", @"variant"];
 }
 
 static NSDictionary *factory_defaults(MSAnnotationKind kind) {
     switch (kind) {
         case MSAnnotateGlass:
-            return @{@"liquid": @0.5, @"radius": @0.5};
+            return @{@"liquid": @0.5, @"radius": @0.5, @"variant": @0};
         case MSAnnotateFrost:
             return @{@"blur": @24, @"radius": @0.4, @"tint": @0.22, @"rim": @0.7, @"shadow": @0.45};
         case MSAnnotateSpotlight:
@@ -60,8 +60,10 @@ NSString *MSAnnotationName(MSAnnotationKind kind) {
     return @"";
 }
 
-const MSParam *MSAnnotationParams(MSAnnotationKind kind) {
-    static const MSParam glass[] = {{@"liquid", @"Liquid edge", 0, 1}, {@"radius", @"Roundness", 0, 1}, {nil, nil, 0, 0}};
+typedef struct { __unsafe_unretained NSString *key; __unsafe_unretained NSString *label; double min, max; } MSParam;
+
+static const MSParam *params_for(MSAnnotationKind kind) {
+    static const MSParam glass[] = {{@"radius", @"Roundness", 0, 1}, {nil, nil, 0, 0}};
     static const MSParam frost[] = {
         {@"blur", @"Blur", 4, 60}, {@"tint", @"Frost", 0, 0.6}, {@"radius", @"Roundness", 0, 1},
         {@"rim", @"Edge light", 0, 1}, {@"shadow", @"Shadow", 0, 1}, {nil, nil, 0, 0}};
@@ -77,6 +79,14 @@ const MSParam *MSAnnotationParams(MSAnnotationKind kind) {
         case MSAnnotateHighlight: return mark;
     }
     return mark;
+}
+
+NSArray<NSDictionary *> *MSAnnotationParamList(MSAnnotationKind kind) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (const MSParam *p = params_for(kind); p->key; p++) {
+        [out addObject:@{@"key": p->key, @"label": p->label, @"min": @(p->min), @"max": @(p->max)}];
+    }
+    return out;
 }
 
 NSArray<NSString *> *MSHighlightColorNames(void) { return @[@"Yellow", @"Green", @"Pink", @"Blue", @"Orange"]; }

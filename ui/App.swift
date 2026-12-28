@@ -1,0 +1,444 @@
+// The app shell: menu bar item, the Liquid Glass capture bar, countdown and recording HUD.
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+@_cdecl("msui_app_run")
+public func msui_app_run() {
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.delegate = AppController.shared
+        app.run()
+    }
+}
+
+// ---- Floating glass panels ----
+
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+@MainActor
+func floatingPanel<V: View>(_ view: V) -> FloatingPanel {
+    let host = NSHostingView(rootView: view)
+    host.sizingOptions = [.intrinsicContentSize]
+    let size = host.fittingSize
+    let p = FloatingPanel(contentRect: NSRect(origin: .zero, size: size),
+                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    p.isOpaque = false
+    p.backgroundColor = .clear
+    p.hasShadow = false  // Liquid Glass brings its own
+    p.level = .statusBar
+    p.isMovableByWindowBackground = true
+    p.isReleasedWhenClosed = false
+    p.hidesOnDeactivate = false
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    p.contentView = host
+    return p
+}
+
+@MainActor
+func screen(containing r: NSRect?) -> NSScreen {
+    let p = r.map { NSPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
+    return NSScreen.screens.first { $0.frame.contains(p) } ?? NSScreen.main ?? NSScreen.screens[0]
+}
+
+@MainActor
+func placeAtBottom(_ p: NSWindow, of s: NSScreen) {
+    let v = s.visibleFrame
+    p.setFrameOrigin(NSPoint(x: v.midX - p.frame.width / 2, y: v.minY + 56))
+}
+
+// ---- Views ----
+
+struct CaptureBar: View {
+    @AppStorage("mode") private var mode = 0
+    let screenshot: () -> Void
+    let record: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Picker("Capture", selection: $mode) {
+                    Label("Entire Screen", systemImage: "display").tag(0)
+                    Label("Window", systemImage: "macwindow").tag(1)
+                    Label("Area", systemImage: "rectangle.dashed").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .labelStyle(.iconOnly)
+                .labelsHidden()
+                .fixedSize()
+                .help("What to capture")
+
+                Button(action: screenshot) { Label("Screenshot", systemImage: "camera.viewfinder") }
+                    .buttonStyle(.glass)
+                    .help("Take a screenshot")
+                Button(action: record) { Label("Record", systemImage: "record.circle.fill") }
+                    .buttonStyle(.glassProminent)
+                    .tint(.red)
+                    .help("Start recording")
+                Button(action: close) { Image(systemName: "xmark") }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .keyboardShortcut(.cancelAction)
+                    .help("Close")
+            }
+            .controlSize(.large)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .glassEffect(.regular, in: .capsule)
+        }
+        .padding(24)  // room for the glass shadow
+    }
+}
+
+@MainActor
+final class Countdown: ObservableObject {
+    @Published var n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+struct CountdownView: View {
+    @ObservedObject var model: Countdown
+    var body: some View {
+        Text("\(model.n)")
+            .font(.system(size: 64, weight: .semibold, design: .rounded).monospacedDigit())
+            .contentTransition(.numericText(countsDown: true))
+            .frame(width: 140, height: 140)
+            .glassEffect(.regular, in: .circle)
+            .padding(30)
+    }
+}
+
+struct RecordingHUD: View {
+    let elapsed: () -> TimeInterval
+    let stop: () -> Void
+    let stopHint: String
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(.red)
+                .frame(width: 10, height: 10)
+                .opacity(pulse ? 0.25 : 1)
+                .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
+                .onAppear { pulse = true }
+            TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                let s = Int(elapsed())
+                Text(String(format: "%d:%02d", s / 60, s % 60))
+                    .font(.system(size: 14, weight: .medium).monospacedDigit())
+            }
+            Button(action: stop) { Label("Stop", systemImage: "stop.fill") }
+                .buttonStyle(.glass)
+                .help("Stop recording (\(stopHint))")
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .glassEffect(.regular, in: .capsule)
+        .padding(24)
+    }
+}
+
+// ---- The controller ----
+
+@MainActor
+final class AppController: NSObject, NSApplicationDelegate {
+    static let shared = AppController()
+
+    private var status: NSStatusItem!
+    private var bar: FloatingPanel?
+    private var hud: FloatingPanel?
+    private var countdownPanel: FloatingPanel?
+    private var recorder: MSRecorder?
+    private var windows: [NSWindow] = []  // editors and Settings: the app shows in the Dock while any is open
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMainMenu()
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        setStatusRecording(false)
+        MSHotkeysInstall { [weak self] action in
+            MainActor.assumeIsolated { self?.hotkey(action) }
+        }
+        NotificationCenter.default.addObserver(forName: .MSSettingsChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                MSHotkeysRegister()
+                if self?.recorder?.recording != true { self?.setStatusRecording(false) }
+            }
+        }
+        showBar()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showBar() }
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for u in urls { if let rec = MSRecording.loadMovie(u) { openRecordingEditor(rec) } }
+    }
+
+    // ---- Windows that make MyScreen a regular app ----
+
+    func track(_ window: NSWindow) {
+        windows.append(window)
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated {
+                self?.windows.removeAll { $0 === n.object as? NSWindow }
+                self?.updatePolicy()
+            }
+        }
+        updatePolicy()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    private func updatePolicy() {
+        let want: NSApplication.ActivationPolicy = windows.isEmpty ? .accessory : .regular
+        if NSApp.activationPolicy() != want { NSApp.setActivationPolicy(want) }
+    }
+
+    // ---- Menus ----
+
+    private func item(_ title: String, _ action: Selector, _ key: String = "", target: AnyObject? = nil) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        i.target = target ?? self
+        return i
+    }
+
+    private func buildMainMenu() {
+        let main = NSMenu()
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "About MyScreen", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(.separator())
+        appMenu.addItem(item("Settings…", #selector(showSettings), ","))
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Hide MyScreen", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit MyScreen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        main.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
+
+        let file = NSMenu(title: "File")
+        file.addItem(item("New Capture", #selector(showBar), "n"))
+        file.addItem(item("Open Recording…", #selector(openRecording), "o"))
+        file.addItem(.separator())
+        file.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        main.addItem(withTitle: "File", action: nil, keyEquivalent: "").submenu = file
+
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
+        edit.addItem(NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"))
+        edit.addItem(.separator())
+        edit.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        edit.addItem(NSMenuItem(title: "Delete", action: #selector(NSText.delete(_:)), keyEquivalent: ""))
+        main.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+
+        let win = NSMenu(title: "Window")
+        win.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        win.addItem(NSMenuItem(title: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: ""))
+        main.addItem(withTitle: "Window", action: nil, keyEquivalent: "").submenu = win
+        NSApp.windowsMenu = win
+        NSApp.mainMenu = main
+    }
+
+    private func setStatusRecording(_ recording: Bool) {
+        guard let b = status.button else { return }
+        if recording {
+            b.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "Stop recording")
+            b.contentTintColor = .systemRed
+            status.menu = nil
+            b.target = self
+            b.action = #selector(stopRecording)
+            return
+        }
+        b.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: "MyScreen")
+        b.contentTintColor = nil
+        let m = NSMenu()
+        var flags = NSEvent.ModifierFlags()
+        let key = MSShortcutMenuKey(MSShortcutFor(.captureBar), &flags)
+        let cap = item("New Capture", #selector(showBar), key)
+        cap.keyEquivalentModifierMask = flags
+        m.addItem(cap)
+        m.addItem(item("Open Recording…", #selector(openRecording)))
+        m.addItem(item("Show Captures Folder", #selector(showFolder)))
+        m.addItem(.separator())
+        m.addItem(item("Settings…", #selector(showSettings), ","))
+        m.addItem(.separator())
+        m.addItem(NSMenuItem(title: "Quit MyScreen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        status.menu = m
+    }
+
+    @objc func showSettings() { SettingsWindow.show() }
+
+    @objc private func showFolder() { NSWorkspace.shared.open(URL(fileURLWithPath: MSCaptureFolder())) }
+
+    @objc private func openRecording() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.movie]
+        p.directoryURL = URL(fileURLWithPath: MSCaptureFolder())
+        NSApp.activate()
+        if p.runModal() == .OK, let u = p.url, let rec = MSRecording.loadMovie(u) { openRecordingEditor(rec) }
+    }
+
+    // ---- Hotkeys ----
+
+    private func hotkey(_ action: MSAction) {
+        if recorder?.recording == true {
+            if action == .captureBar || action.rawValue >= MSAction.recordArea.rawValue { stopRecording() }
+            return
+        }
+        switch action {
+        case .captureBar: if bar?.isVisible == true { hideBar() } else { showBar() }
+        case .shotArea: screenshot(of: .area)
+        case .shotWindow: screenshot(of: .window)
+        case .shotScreen: screenshot(of: .display)
+        case .recordArea: record(of: .area)
+        case .recordScreen: record(of: .display)
+        @unknown default: break
+        }
+    }
+
+    // ---- Capture bar ----
+
+    private var mode: MSTargetKind { MSTargetKind(rawValue: UserDefaults.standard.integer(forKey: "mode")) ?? .display }
+
+    @objc func showBar() {
+        if recorder?.recording == true { return }
+        if bar == nil {
+            bar = floatingPanel(CaptureBar(screenshot: { [weak self] in self?.screenshot(of: self?.mode ?? .display) },
+                                           record: { [weak self] in self?.record(of: self?.mode ?? .display) },
+                                           close: { [weak self] in self?.hideBar() }))
+        }
+        guard let bar else { return }
+        placeAtBottom(bar, of: screen(containing: nil))
+        bar.alphaValue = 0
+        bar.makeKeyAndOrderFront(nil)
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.18; bar.animator().alphaValue = 1 }
+    }
+
+    func hideBar() {
+        guard let bar, bar.isVisible else { return }
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.12; bar.animator().alphaValue = 0 },
+                                             completionHandler: { bar.orderOut(nil) })
+    }
+
+    private func screenshot(of kind: MSTargetKind) {
+        bar?.orderOut(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            MSPickTarget(kind) { [weak self] t in
+                guard let self else { return }
+                guard let t else { self.showBar(); return }
+                MSTakeScreenshot(t) { image, error in
+                    guard let image else { MSShowError("Couldn't take the screenshot", error); return }
+                    if MSPrefPlaySound() { (NSSound(named: "Grab") ?? NSSound(named: "Tink"))?.play() }
+                    self.deliver(image, scale: t.scale)
+                }
+            }
+        }
+    }
+
+    private func deliver(_ image: CGImage, scale: Double) {
+        switch MSPrefAfterScreenshot() {
+        case .openEditor:
+            EditorWindow.open(EditorModel(image: image, pixelScale: scale))
+        case .copy:
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setData(MSStyledPNG(image, scale, MSStyle.savedDefault()), forType: .png)
+        default:
+            let url = URL(fileURLWithPath: MSCaptureFolder()).appendingPathComponent(MSScreenshotName() + ".png")
+            do { try MSStyledPNG(image, scale, MSStyle.savedDefault()).write(to: url, options: .atomic) }
+            catch { MSShowError("Couldn't save the screenshot", error) }
+        }
+    }
+
+    private func record(of kind: MSTargetKind) {
+        bar?.orderOut(nil)
+        MSPickTarget(kind) { [weak self] t in
+            guard let self else { return }
+            guard let t else { self.showBar(); return }
+            self.countdown(on: t) { self.startRecording(t) }
+        }
+    }
+
+    // ---- Countdown and recording ----
+
+    private func countdown(on t: MSTarget, then go: @escaping () -> Void) {
+        let secs = MSPrefCountdown()
+        guard secs > 0 else { go(); return }
+        let model = Countdown(secs)
+        let p = floatingPanel(CountdownView(model: model))
+        p.ignoresMouseEvents = true
+        let f = screen(containing: t.globalRect).frame
+        p.setFrameOrigin(NSPoint(x: f.midX - p.frame.width / 2, y: f.midY - p.frame.height / 2))
+        p.orderFrontRegardless()
+        countdownPanel = p
+        Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                if model.n > 1 {
+                    withAnimation(.snappy) { model.n -= 1 }
+                    return
+                }
+                timer.invalidate()
+                self?.countdownPanel?.orderOut(nil)
+                self?.countdownPanel = nil
+                go()
+            }
+        }
+    }
+
+    private func startRecording(_ t: MSTarget) {
+        let r = MSRecorder()
+        recorder = r
+        r.start(with: t, started: { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.recorder = nil
+                MSShowError("Couldn't start recording", error)
+                self.showBar()
+                return
+            }
+            self.setStatusRecording(true)
+            self.showHud(t)
+        }, finished: { [weak self] rec, error in
+            guard let self else { return }
+            self.hideHud()
+            self.setStatusRecording(false)
+            self.recorder = nil
+            guard let rec else { MSShowError("The recording failed", error); return }
+            self.openRecordingEditor(rec)
+        })
+    }
+
+    @objc private func stopRecording() {
+        guard recorder?.recording == true else { return }
+        recorder?.stop()
+        hideHud()
+    }
+
+    private func showHud(_ t: MSTarget) {
+        let hint = MSShortcutLabel(MSShortcutFor(.captureBar))
+        let p = floatingPanel(RecordingHUD(elapsed: { [weak self] in self?.recorder?.elapsed ?? 0 },
+                                           stop: { [weak self] in self?.stopRecording() }, stopHint: hint))
+        placeAtBottom(p, of: screen(containing: t.globalRect))
+        p.orderFrontRegardless()
+        hud = p
+    }
+
+    private func hideHud() {
+        hud?.orderOut(nil)
+        hud = nil
+    }
+
+    func openRecordingEditor(_ rec: MSRecording) {
+        MSOpenRecordingAsset(rec) { asset, track, error in
+            guard let asset, let track else { MSShowError("Couldn't open the recording", error); return }
+            EditorWindow.open(EditorModel(recording: rec, asset: asset, track: track))
+        }
+    }
+}

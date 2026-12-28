@@ -11,9 +11,11 @@ APP=build/MyScreen.app
 VERSION=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -n 1)
 
 blood build myscreen.main -o build/myscreen
+./scripts/build-ui.sh
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+cp build/libMyScreenUI.dylib "$APP/Contents/Frameworks/"
 cp build/myscreen "$APP/Contents/MacOS/MyScreen"
 [ -f assets/AppIcon.icns ] && cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
@@ -30,7 +32,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
     <key>CFBundleVersion</key><string>${VERSION}</string>
-    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -43,13 +45,13 @@ PLIST
 # A stable identity keeps the Screen Recording permission across rebuilds (scripts/setup-signing.sh).
 KC="$HOME/Library/Keychains/myscreen-signing.keychain-db"
 if [ -n "${MYSCREEN_SIGN_ID:-}" ]; then
-    codesign --force --sign "$MYSCREEN_SIGN_ID" --identifier app.myscreen "$APP"
+    codesign --force --sign "$MYSCREEN_SIGN_ID" --identifier app.myscreen --deep "$APP"
 elif [ -f "$KC" ]; then
     security unlock-keychain -p myscreen "$KC"
-    codesign --force --sign "MyScreen Local Signing" --keychain "$KC" --identifier app.myscreen "$APP"
+    codesign --force --sign "MyScreen Local Signing" --keychain "$KC" --identifier app.myscreen --deep "$APP"
 else
     echo "note: signing ad hoc; macOS will ask for Screen Recording again after every build."
     echo "      Run ./scripts/setup-signing.sh once to fix that."
-    codesign --force --sign - --identifier app.myscreen "$APP"
+    codesign --force --sign - --identifier app.myscreen --deep "$APP"
 fi
 echo "built $APP"

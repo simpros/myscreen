@@ -2,6 +2,9 @@
 // with no screen-recording permission needed. Writes still.png, source.mov and export.mp4 to DIR.
 #import "ms.h"
 
+/// In the Swift layer: open Settings and an editor on `shot`, snapshot them into `dir`.
+extern void MSUISelftestWindows(NSString *dir, CGImageRef shot) __attribute__((weak_import));
+
 static CGImageRef synthetic_frame(size_t w, size_t h, double t) {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
@@ -74,7 +77,7 @@ static BOOL write_movie(NSURL *url, size_t w, size_t h, double seconds) {
     return wr.status == AVAssetWriterStatusCompleted;
 }
 
-int32_t ms_dev_selftest(const uint8_t *dir_bytes, size_t len) {
+int32_t ms_dev_selftest_impl(const uint8_t *dir_bytes, size_t len) {
     @autoreleasepool {
         NSString *dir = [[NSString alloc] initWithBytes:dir_bytes length:len encoding:NSUTF8StringEncoding];
         [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -136,40 +139,8 @@ int32_t ms_dev_selftest(const uint8_t *dir_bytes, size_t len) {
                 CGColorSpaceRelease(gcs);
             }
 
-            // The real windows, drawn to PNGs (they flash on screen briefly).
-            [NSApplication sharedApplication];
-            NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
-            MSShowSettings();
-            MSOpenImageEditor(shot, 1.0);
-            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
-            int n = 0;
-            if (getenv("MS_DUMP")) {
-                for (NSWindow *w in NSApp.windows) {
-                    if (!w.visible) continue;
-                    printf("== %s\n", w.title.UTF8String);
-                    __block void (^dump)(NSView *, int);
-                    dump = ^(NSView *v, int d) {
-                        if (d > 14) return;
-                        NSRect f = v.frame;
-                        NSString *extra = [v isKindOfClass:NSTextField.class] ? ((NSTextField *)v).stringValue : @"";
-                        printf("%*s%s %.0f,%.0f %.0fx%.0f%s %s\n", d * 2, "", NSStringFromClass(v.class).UTF8String,
-                               f.origin.x, f.origin.y, f.size.width, f.size.height, v.hidden ? " HIDDEN" : "", extra.UTF8String);
-                        for (NSView *c in v.subviews) dump(c, d + 1);
-                    };
-                    dump(w.contentView, 0);
-                }
-            }
-            for (NSWindow *w in NSApp.windows) {
-                if (!w.visible || !w.contentView) continue;
-                NSView *v = w.contentView.superview ?: w.contentView;
-                NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
-                [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
-                NSString *name = [NSString stringWithFormat:@"window-%d-%@.png", n++,
-                                  [w.title stringByReplacingOccurrencesOfString:@" " withString:@"_"]];
-                [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
-                    writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
-                [w close];
-            }
+            // The real SwiftUI windows, drawn to PNGs (they flash on screen briefly).
+            if (MSUISelftestWindows) MSUISelftestWindows(dir, shot);
             CGImageRelease(shot);
         }
 
