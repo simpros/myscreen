@@ -1,6 +1,6 @@
 // The editor: canvas, tools in the window toolbar, a grouped inspector, export.
-// Glass effects are real Liquid Glass (SwiftUI .glassEffect) laid over the rendered image; exports
-// capture that same view, so what you see is exactly what you get.
+// Circles and arrows are vector overlays drawn live; the styled image only re-renders (off the main
+// thread) when the look changes, so dragging stays smooth.
 import AppKit
 import AVKit
 import ScreenCaptureKit
@@ -8,42 +8,106 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum Tool: Int, CaseIterable, Identifiable {
-    case select, glass, frost, spotlight, highlight
+    case select, circle, arrow
     var id: Self { self }
-    var kind: MSAnnotationKind? {
-        switch self {
-        case .select: nil
-        case .glass: .annotateGlass
-        case .frost: .annotateFrost
-        case .spotlight: .annotateSpotlight
-        case .highlight: .annotateHighlight
-        }
-    }
     var title: String {
         switch self {
         case .select: "Select"
-        case .glass: "Glass"
-        case .frost: "Frost"
-        case .spotlight: "Spotlight"
-        case .highlight: "Highlight"
+        case .circle: "Circle"
+        case .arrow: "Arrow"
         }
     }
     var symbol: String {
         switch self {
         case .select: "cursorarrow"
-        case .glass: "circle.circle"
-        case .frost: "square.on.square.squareshape.controlhandles"
-        case .spotlight: "light.max"
-        case .highlight: "highlighter"
+        case .circle: "circle"
+        case .arrow: "arrow.up.right"
         }
     }
     var key: Character {
         switch self {
         case .select: "v"
-        case .glass: "g"
-        case .frost: "f"
-        case .spotlight: "s"
-        case .highlight: "h"
+        case .circle: "o"
+        case .arrow: "a"
+        }
+    }
+}
+
+let markColors: [(name: String, color: Color)] = [
+    ("Red", Color(red: 1.0, green: 0.23, blue: 0.19)), ("Orange", Color(red: 1.0, green: 0.58, blue: 0.0)),
+    ("Yellow", Color(red: 1.0, green: 0.8, blue: 0.0)), ("Green", Color(red: 0.2, green: 0.78, blue: 0.35)),
+    ("Blue", Color(red: 0.0, green: 0.48, blue: 1.0)), ("Purple", Color(red: 0.69, green: 0.32, blue: 0.87)),
+    ("White", .white), ("Black", .black),
+]
+
+/// A circle or arrow. Points are normalized to the screenshot (0...1, top-left origin).
+/// A circle fills the box from `a` to `b`; an arrow points from `a` to `b`.
+struct Mark: Identifiable, Equatable {
+    enum Kind { case circle, arrow }
+    let id = UUID()
+    var kind: Kind
+    var a: CGPoint
+    var b: CGPoint
+    var color: Int
+    var width: Double  // export points
+}
+
+// ---- Drawing (shared by the canvas and export) ----
+
+struct MarkDrawing {
+    var map: (CGPoint) -> CGPoint  // normalized -> target coordinates
+    var k: CGFloat                 // target points per export point
+
+    func draw(_ m: Mark, in ctx: inout GraphicsContext) {
+        let a = map(m.a), b = map(m.b), w = m.width * k
+        let color = markColors[max(0, min(markColors.count - 1, m.color))].color
+        var c = ctx
+        c.addFilter(.shadow(color: .black.opacity(0.3), radius: 2.5 * k, x: 0, y: 1 * k))
+        switch m.kind {
+        case .circle:
+            let r = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+            c.stroke(Path(ellipseIn: r.insetBy(dx: w / 2, dy: w / 2)), with: .color(color), lineWidth: w)
+        case .arrow:
+            c.fill(arrowPath(from: a, to: b, width: w), with: .color(color))
+        }
+    }
+
+    func arrowPath(from a: CGPoint, to b: CGPoint, width w: CGFloat) -> Path {
+        let dx = b.x - a.x, dy = b.y - a.y, len = max(hypot(dx, dy), 0.001)
+        let ux = dx / len, uy = dy / len, nx = -uy, ny = ux
+        let head = min(w * 5, len * 0.6), half = head * 0.6
+        let base = CGPoint(x: b.x - ux * head, y: b.y - uy * head)
+        var p = Path()
+        // Shaft: tapers slightly from the tail, joins the head.
+        p.move(to: CGPoint(x: a.x + nx * w * 0.5, y: a.y + ny * w * 0.5))
+        p.addLine(to: CGPoint(x: base.x + nx * w / 2, y: base.y + ny * w / 2))
+        p.addLine(to: CGPoint(x: base.x + nx * half, y: base.y + ny * half))
+        p.addLine(to: b)
+        p.addLine(to: CGPoint(x: base.x - nx * half, y: base.y - ny * half))
+        p.addLine(to: CGPoint(x: base.x - nx * w / 2, y: base.y - ny * w / 2))
+        p.addLine(to: CGPoint(x: a.x - nx * w * 0.5, y: a.y - ny * w * 0.5))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// The finished still at export size: the styled image plus marks, for ImageRenderer.
+struct StillComposite: View {
+    let image: CGImage
+    let layout: MSLayout
+    let marks: [Mark]
+    let size: CGSize  // export points
+
+    var body: some View {
+        let k = size.width / layout.out_w
+        let L = layout
+        ZStack {
+            Image(decorative: image, scale: 1).resizable().frame(width: size.width, height: size.height)
+            SwiftUI.Canvas { ctx, _ in
+                let d = MarkDrawing(map: { CGPoint(x: (L.x + $0.x * L.w) * k, y: (L.y + $0.y * L.h) * k) }, k: 1)
+                for m in marks { d.draw(m, in: &ctx) }
+            }
+            .frame(width: size.width, height: size.height)
         }
     }
 }
@@ -62,15 +126,18 @@ final class EditorModel: ObservableObject {
     weak var window: NSWindow?
 
     let style = MSStyle.savedDefault()
-    @Published var annotations: [MSAnnotation] = []
-    @Published var selected: MSAnnotation?
+    @Published var styleRevision = 0
+    @Published var marks: [Mark] = []
+    @Published var selectedID: UUID?
     @Published var tool: Tool = .select
-    @Published var revision = 0          // bumped when a style or effect property (a class field) changes
     @Published var preview: CGImage?
     @Published var previewLayout = MSLayout()
     @Published var exportProgress: Double?
-    private var template: MSAnnotation?
+    @AppStorage("mark.color") var defaultColor = 0
+    @AppStorage("mark.width") var defaultWidth = 5.0
+    var viewWidth: CGFloat = 1000 { didSet { if abs(viewWidth - oldValue) > 80 { restyle() } } }
     private var exportSession: AVAssetExportSession?
+    private var generation = 0
     private var pending = false
 
     var isVideo: Bool { recording != nil }
@@ -94,75 +161,41 @@ final class EditorModel: ObservableObject {
         player = p
     }
 
-    // ---- Bindings for the inspector ----
+    var selected: Mark? { marks.first { $0.id == selectedID } }
+    var selectedIndex: Int? { marks.firstIndex { $0.id == selectedID } }
 
     func bind<T>(_ kp: ReferenceWritableKeyPath<MSStyle, T>) -> Binding<T> {
-        Binding(get: { self.style[keyPath: kp] }, set: { self.style[keyPath: kp] = $0; self.changed() })
+        Binding(get: { self.style[keyPath: kp] }, set: { self.style[keyPath: kp] = $0; self.restyle() })
     }
 
-    /// What the effect inspector edits: the selected effect, or the look of new ones for the active tool.
-    var effectTarget: MSAnnotation? {
-        if let selected { return selected }
-        guard let kind = tool.kind else { return nil }
-        if template?.kind != kind { template = MSAnnotation(kind, rect: .zero) }
-        return template
+    /// Color and width: the selected mark's, otherwise what new marks get.
+    var colorBinding: Binding<Int> {
+        Binding(get: { self.selected?.color ?? self.defaultColor },
+                set: { v in self.defaultColor = v; if let i = self.selectedIndex { self.marks[i].color = v } })
     }
-
-    func param(_ key: String) -> Binding<Double> {
-        Binding(get: { (self.effectTarget?.value(forKey: key) as? NSNumber)?.doubleValue ?? 0 },
-                set: { v in
-                    guard let t = self.effectTarget else { return }
-                    t.setValue(v, forKey: key)
-                    t.saveAsKindDefault()
-                    self.changed()
-                })
-    }
-
-    func intParam(_ key: String) -> Binding<Int> {
-        Binding(get: { (self.effectTarget?.value(forKey: key) as? NSNumber)?.intValue ?? 0 },
-                set: { v in
-                    guard let t = self.effectTarget else { return }
-                    t.setValue(v, forKey: key)
-                    t.saveAsKindDefault()
-                    self.changed()
-                })
-    }
-
-    func resetEffect() {
-        guard let t = effectTarget else { return }
-        UserDefaults.standard.removeObject(forKey: "effect.\(t.kind.rawValue)")
-        let fresh = MSAnnotation(t.kind, rect: t.rect)
-        if t === selected, let i = annotations.firstIndex(where: { $0 === t }) {
-            annotations[i] = fresh
-            selected = fresh
-        } else {
-            template = fresh
-        }
-        changed()
+    var widthBinding: Binding<Double> {
+        Binding(get: { self.selected?.width ?? self.defaultWidth },
+                set: { v in self.defaultWidth = v; if let i = self.selectedIndex { self.marks[i].width = v } })
     }
 
     func setTool(_ t: Tool) {
         tool = t
-        if t != .select { selected = nil }
-        revision += 1
+        if t != .select { selectedID = nil }
     }
 
     func deleteSelected() {
-        guard let s = selected else { return }
-        annotations.removeAll { $0 === s }
-        selected = nil
-        changed()
+        guard let id = selectedID else { return }
+        marks.removeAll { $0.id == id }
+        selectedID = nil
     }
 
-    func removeAll() {
-        annotations.removeAll()
-        selected = nil
-        changed()
-    }
+    // ---- Rendering ----
 
-    /// Something changed: refresh the inspector and re-render, coalesced to one render per runloop turn.
-    func changed() {
-        revision += 1
+    var exportWidth: Double { image.map { MSStillExportWidth($0, pixelScale, style) } ?? 1920 }
+
+    /// The look changed: re-render once per runloop turn, off the main thread.
+    func restyle() {
+        styleRevision += 1
         if pending { return }
         pending = true
         DispatchQueue.main.async {
@@ -171,10 +204,6 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    // ---- Rendering ----
-
-    var exportWidth: Double { image.map { MSStillExportWidth($0, pixelScale, style) } ?? 1920 }
-
     func render() {
         if let player, let asset, let track, let recording {
             player.currentItem?.videoComposition = MSMakeComposition(asset, track, recording, style, 1920)
@@ -182,39 +211,40 @@ final class EditorModel: ObservableObject {
             return
         }
         guard let image else { return }
-        var L = MSLayout()
-        preview = MSRenderStill(image, pixelScale, annotations, style, min(exportWidth, 2400), true, &L)
-        previewLayout = L
-    }
-
-    var glass: [GlassSpec] {
-        annotations.filter { $0.kind == .annotateGlass }.map(GlassSpec.init)
+        generation += 1
+        let gen = generation, scale = pixelScale
+        let style = self.style.copy() as! MSStyle
+        // About the canvas's pixel size: enough to be sharp, small enough to be quick.
+        let w = min(exportWidth, max(1200, Double(viewWidth) * 2))
+        DispatchQueue.global(qos: .userInteractive).async {
+            var L = MSLayout()
+            let img = MSRenderStill(image, scale, style, w, &L)
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                self.preview = img
+                self.previewLayout = L
+            }
+        }
     }
 
     // ---- Copy / export ----
 
-    /// The full-size PNG, Liquid Glass included.
-    func stillPNG() async -> Data? {
+    func stillPNG() -> Data? {
         guard let image else { return nil }
         var L = MSLayout()
-        let hasGlass = annotations.contains { $0.kind == .annotateGlass }
-        guard let base = MSRenderStill(image, pixelScale, annotations, style, exportWidth, hasGlass, &L) else { return nil }
-        if hasGlass {
-            if let baked = await GlassBaker.bake(base: base, layout: L, glass: glass) { return MSPNGData(baked) }
-            // Couldn't capture the real glass (no Screen Recording permission?): fall back to the drawn approximation.
-            guard let drawn = MSRenderStill(image, pixelScale, annotations, style, exportWidth, false, nil) else { return nil }
-            return MSPNGData(drawn)
-        }
-        return MSPNGData(base)
+        guard let base = MSRenderStill(image, pixelScale, style, exportWidth, &L) else { return nil }
+        if marks.isEmpty { return MSPNGData(base) }
+        let r = ImageRenderer(content: StillComposite(image: base, layout: L, marks: marks,
+                                                      size: CGSize(width: L.out_w / 2, height: L.out_h / 2)))
+        r.scale = 2
+        return r.cgImage.map(MSPNGData)
     }
 
     func copy() {
-        Task {
-            guard let png = await stillPNG() else { return }
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setData(png, forType: .png)
-        }
+        guard let png = stillPNG() else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(png, forType: .png)
     }
 
     func reveal() {
@@ -245,10 +275,8 @@ final class EditorModel: ObservableObject {
                     let widths: [Double] = [1920, 2560, 3840]
                     self.exportMovie(to: url, width: widths[max(0, min(2, quality?.indexOfSelectedItem ?? 0))])
                 } else {
-                    Task {
-                        do { try await self.stillPNG()?.write(to: url, options: .atomic) }
-                        catch { MSShowError("Couldn't save the image", error) }
-                    }
+                    do { try self.stillPNG()?.write(to: url, options: .atomic) }
+                    catch { MSShowError("Couldn't save the image", error) }
                 }
             }
         }
@@ -277,103 +305,15 @@ final class EditorModel: ObservableObject {
     func cancelExport() { exportSession?.cancelExport() }
 }
 
-struct GlassSpec: Identifiable {
-    let id: ObjectIdentifier
-    let rect: CGRect      // normalized to the screenshot, top-left origin
-    let radius: Double    // 0 square .. 1 pill
-    let regular: Bool
-
-    init(_ a: MSAnnotation) {
-        id = ObjectIdentifier(a)
-        rect = a.rect
-        radius = a.radius
-        regular = a.variant == 1
-    }
-}
-
-// ---- The composed still: rendered image + real Liquid Glass ----
-
-/// Laid out in "export points" (export pixels / 2), so preview and export match exactly.
-struct StillComposite: View {
-    let image: CGImage
-    let layout: MSLayout
-    let glass: [GlassSpec]
-    let size: CGSize      // export points
-
-    var body: some View {
-        let k = size.width / layout.out_w  // points per layout pixel
-        ZStack(alignment: .topLeading) {
-            Image(decorative: image, scale: 1)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: size.width, height: size.height)
-            ForEach(glass) { g in
-                let r = CGRect(x: (layout.x + g.rect.minX * layout.w) * k, y: (layout.y + g.rect.minY * layout.h) * k,
-                               width: g.rect.width * layout.w * k, height: g.rect.height * layout.h * k)
-                Color.clear
-                    .frame(width: r.width, height: r.height)
-                    .glassEffect(g.regular ? .regular : .clear,
-                                 in: RoundedRectangle(cornerRadius: g.radius * min(r.width, r.height) / 2, style: .continuous))
-                    .offset(x: r.minX, y: r.minY)
-            }
-        }
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
-    }
-}
-
-/// Renders StillComposite in a real window and captures it with ScreenCaptureKit, because Liquid Glass
-/// is drawn by the window server and can't be rendered offscreen.
-@MainActor
-enum GlassBaker {
-    static func bake(base: CGImage, layout: MSLayout, glass: [GlassSpec]) async -> CGImage? {
-        guard let screen = NSScreen.main else { return nil }
-        let scale = screen.backingScaleFactor
-        let size = CGSize(width: layout.out_w / scale, height: layout.out_h / scale)
-        let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
-        w.isOpaque = false
-        w.backgroundColor = .clear
-        w.hasShadow = false
-        w.isReleasedWhenClosed = false
-        w.ignoresMouseEvents = true
-        w.sharingType = .readOnly
-        w.contentView = NSHostingView(rootView: StillComposite(image: base, layout: layout, glass: glass, size: size))
-        w.setFrame(NSRect(origin: screen.frame.origin, size: size), display: true)
-        w.orderBack(nil)  // behind everything; ScreenCaptureKit captures it even when covered
-        defer { w.orderOut(nil) }
-        try? await Task.sleep(for: .milliseconds(400))
-        return await capture(w, width: Int(layout.out_w), height: Int(layout.out_h))
-    }
-
-    /// One of our own windows, as the window server draws it (Liquid Glass included).
-    static func capture(_ w: NSWindow, width: Int? = nil, height: Int? = nil) async -> CGImage? {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let win = content.windows.first(where: { $0.windowID == CGWindowID(w.windowNumber) }) else { return nil }
-            let cfg = SCStreamConfiguration()
-            let scale = w.backingScaleFactor
-            cfg.width = width ?? Int(w.frame.width * scale)
-            cfg.height = height ?? Int(w.frame.height * scale)
-            cfg.showsCursor = false
-            cfg.ignoreShadowsSingleWindow = true
-            cfg.captureResolution = .best
-            return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win),
-                                                             configuration: cfg)
-        } catch {
-            return nil
-        }
-    }
-}
-
 // ---- Canvas ----
 
-struct Canvas: View {
+struct CanvasView: View {
     @ObservedObject var m: EditorModel
     @FocusState private var focused: Bool
-    @State private var mode = 0          // 0 none, 1 create, 2 move, 3 resize
-    @State private var origin = CGPoint.zero
-    @State private var start = CGRect.zero
-    @State private var corner = 0
-    @State private var draft = CGRect.zero
+    @State private var mode = 0          // 0 none, 1 create, 2 move, 3 handle
+    @State private var handleIndex = 0
+    @State private var startMark: Mark?
+    @State private var draft: Mark?
 
     var body: some View {
         GeometryReader { geo in
@@ -381,48 +321,36 @@ struct Canvas: View {
             ZStack(alignment: .topLeading) {
                 if let img = m.preview, ir.width > 0 {
                     let plain = !m.style.backgroundEnabled
-                    let exportPts = CGSize(width: m.exportWidth / 2, height: m.exportWidth / 2 * m.previewLayout.out_h / m.previewLayout.out_w)
-                    StillComposite(image: img, layout: m.previewLayout, glass: m.glass, size: exportPts)
-                        .scaleEffect(ir.width / exportPts.width, anchor: .topLeading)
-                        .frame(width: ir.width, height: ir.height, alignment: .topLeading)
+                    Image(decorative: img, scale: 1)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: ir.width, height: ir.height)
                         .clipShape(RoundedRectangle(cornerRadius: plain ? 6 : 2, style: .continuous))
                         .shadow(color: .black.opacity(plain ? 0.25 : 0.15), radius: plain ? 18 : 10, y: 6)
                         .offset(x: ir.minX, y: ir.minY)
-                        .id(m.revision)
                 }
-                if mode == 1, draft.width > 0 {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-                        .frame(width: draft.width, height: draft.height)
-                        .offset(x: draft.minX, y: draft.minY)
+                SwiftUI.Canvas { ctx, _ in
+                    guard ir.width > 0 else { return }
+                    let d = MarkDrawing(map: { view($0, ir) }, k: ir.width / (m.exportWidth / 2))
+                    for mark in m.marks { d.draw(mark, in: &ctx) }
+                    if let draft { d.draw(draft, in: &ctx) }
+                    if let s = m.selected { drawSelection(s, ir, &ctx) }
                 }
-                if let s = m.selected {
-                    let r = viewRect(s.rect, ir)
-                    Rectangle()
-                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
-                        .frame(width: r.width + 3, height: r.height + 3)
-                        .offset(x: r.minX - 1.5, y: r.minY - 1.5)
-                    ForEach(0..<4, id: \.self) { i in
-                        let c = handle(i, r)
-                        Circle()
-                            .fill(.white)
-                            .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 1.5))
-                            .frame(width: 10, height: 10)
-                            .offset(x: c.x - 5, y: c.y - 5)
-                    }
-                }
+                .allowsHitTesting(false)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
-                    if mode == 0 && v.translation == .zero || origin != v.startLocation { down(v.startLocation, ir) }
-                    dragged(v.location, ir)
+                    if mode == 0 { down(v.startLocation, ir) }
+                    dragged(v.location, v.startLocation, ir)
                 }
-                .onEnded { _ in up(ir) })
+                .onEnded { _ in up() })
             .onContinuousHover { phase in
                 if case .active = phase, m.tool != .select { NSCursor.crosshair.set() } else { NSCursor.arrow.set() }
             }
+            .onAppear { m.viewWidth = geo.size.width }
+            .onChange(of: geo.size.width) { _, w in m.viewWidth = w }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         .focusable()
@@ -430,7 +358,7 @@ struct Canvas: View {
         .focused($focused)
         .onAppear { focused = true }
         .onDeleteCommand { m.deleteSelected() }
-        .onExitCommand { m.setTool(.select); m.selected = nil; m.changed() }
+        .onExitCommand { m.setTool(.select); m.selectedID = nil }
         .onKeyPress(characters: .letters) { press in
             guard press.modifiers.isEmpty, let c = press.characters.lowercased().first,
                   let t = Tool.allCases.first(where: { $0.key == c }) else { return .ignored }
@@ -438,6 +366,8 @@ struct Canvas: View {
             return .handled
         }
     }
+
+    // ---- Geometry ----
 
     private func imageRect(_ bounds: CGSize) -> CGRect {
         let L = m.previewLayout
@@ -449,100 +379,119 @@ struct Canvas: View {
         return CGRect(x: (area.midX - w / 2).rounded(), y: (area.midY - h / 2).rounded(), width: w, height: h)
     }
 
-    private func viewRect(_ n: CGRect, _ ir: CGRect) -> CGRect {
+    private func view(_ n: CGPoint, _ ir: CGRect) -> CGPoint {
         let L = m.previewLayout, f = ir.width / L.out_w
-        return CGRect(x: ir.minX + (L.x + n.minX * L.w) * f, y: ir.minY + (L.y + n.minY * L.h) * f,
-                      width: n.width * L.w * f, height: n.height * L.h * f)
+        return CGPoint(x: ir.minX + (L.x + n.x * L.w) * f, y: ir.minY + (L.y + n.y * L.h) * f)
     }
 
     private func norm(_ p: CGPoint, _ ir: CGRect) -> CGPoint {
         let L = m.previewLayout, f = ir.width / L.out_w
-        return CGPoint(x: ((p.x - ir.minX) / f - L.x) / L.w, y: ((p.y - ir.minY) / f - L.y) / L.h)
+        let x = ((p.x - ir.minX) / f - L.x) / L.w, y = ((p.y - ir.minY) / f - L.y) / L.h
+        return CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1))
     }
 
-    private func normRect(_ v: CGRect, _ ir: CGRect) -> CGRect {
-        let a = norm(v.origin, ir), b = norm(CGPoint(x: v.maxX, y: v.maxY), ir)
-        return CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
-            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+    /// Circle: the four corners of its box. Arrow: tail and tip.
+    private func handles(_ mk: Mark, _ ir: CGRect) -> [CGPoint] {
+        let a = view(mk.a, ir), b = view(mk.b, ir)
+        if mk.kind == .arrow { return [a, b] }
+        return [a, CGPoint(x: b.x, y: a.y), CGPoint(x: a.x, y: b.y), b]
     }
 
-    private func handle(_ i: Int, _ r: CGRect) -> CGPoint {
-        CGPoint(x: i % 2 == 1 ? r.maxX : r.minX, y: i / 2 == 1 ? r.maxY : r.minY)
+    private func hit(_ mk: Mark, _ p: CGPoint, _ ir: CGRect) -> Bool {
+        let a = view(mk.a, ir), b = view(mk.b, ir)
+        let tol = max(8, mk.width * ir.width / (m.exportWidth / 2))
+        switch mk.kind {
+        case .circle:
+            let r = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+            return r.insetBy(dx: -tol, dy: -tol).contains(p)
+        case .arrow:
+            let dx = b.x - a.x, dy = b.y - a.y, l2 = max(dx * dx + dy * dy, 1)
+            let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2))
+            return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)) <= tol
+        }
     }
+
+    private func drawSelection(_ s: Mark, _ ir: CGRect, _ ctx: inout GraphicsContext) {
+        let hs = handles(s, ir)
+        if s.kind == .circle {
+            let a = view(s.a, ir), b = view(s.b, ir)
+            let r = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+            ctx.stroke(Path(r), with: .color(.accentColor.opacity(0.8)), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        }
+        for h in hs {
+            let r = CGRect(x: h.x - 5, y: h.y - 5, width: 10, height: 10)
+            ctx.fill(Path(ellipseIn: r), with: .color(.white))
+            ctx.stroke(Path(ellipseIn: r), with: .color(.accentColor), lineWidth: 1.5)
+        }
+    }
+
+    // ---- Mouse ----
 
     private func down(_ p: CGPoint, _ ir: CGRect) {
         focused = true
-        origin = p
         if m.tool != .select {
-            mode = ir.contains(p) ? 1 : -1
-            draft = .zero
+            guard ir.contains(p) else { mode = -1; return }
+            let n = norm(p, ir)
+            draft = Mark(kind: m.tool == .circle ? .circle : .arrow, a: n, b: n, color: m.defaultColor, width: m.defaultWidth)
+            mode = 1
             return
         }
         if let s = m.selected {
-            let r = viewRect(s.rect, ir)
-            for i in 0..<4 {
-                let c = handle(i, r)
-                if abs(p.x - c.x) <= 9 && abs(p.y - c.y) <= 9 {
-                    mode = 3; corner = i; start = s.rect
-                    return
-                }
+            for (i, h) in handles(s, ir).enumerated() where hypot(p.x - h.x, p.y - h.y) <= 9 {
+                mode = 3; handleIndex = i; startMark = s
+                return
             }
         }
-        for a in m.annotations.reversed() where viewRect(a.rect, ir).insetBy(dx: -3, dy: -3).contains(p) {
-            m.selected = a
+        if let hitMark = m.marks.last(where: { hit($0, p, ir) }) {
+            m.selectedID = hitMark.id
+            startMark = hitMark
             mode = 2
-            start = a.rect
-            m.revision += 1
             return
         }
-        m.selected = nil
+        m.selectedID = nil
         mode = -1
-        m.revision += 1
     }
 
-    private func dragged(_ q: CGPoint, _ ir: CGRect) {
-        let p = CGPoint(x: min(max(q.x, ir.minX), ir.maxX), y: min(max(q.y, ir.minY), ir.maxY))
+    private func dragged(_ p: CGPoint, _ start: CGPoint, _ ir: CGRect) {
+        let n = norm(p, ir)
         switch mode {
         case 1:
-            draft = CGRect(x: min(origin.x, p.x), y: min(origin.y, p.y), width: abs(p.x - origin.x), height: abs(p.y - origin.y))
+            draft?.b = n
         case 2:
-            guard let s = m.selected else { return }
-            let a = norm(origin, ir), b = norm(p, ir)
-            var r = start
-            r.origin.x = min(max(r.minX + b.x - a.x, 0), 1 - r.width)
-            r.origin.y = min(max(r.minY + b.y - a.y, 0), 1 - r.height)
-            s.rect = r
-            m.changed()
+            guard let s = startMark, let i = m.selectedIndex else { return }
+            let o = norm(start, ir)
+            var dx = n.x - o.x, dy = n.y - o.y
+            // Keep the whole mark on the image.
+            dx = min(max(dx, -min(s.a.x, s.b.x)), 1 - max(s.a.x, s.b.x))
+            dy = min(max(dy, -min(s.a.y, s.b.y)), 1 - max(s.a.y, s.b.y))
+            m.marks[i].a = CGPoint(x: s.a.x + dx, y: s.a.y + dy)
+            m.marks[i].b = CGPoint(x: s.b.x + dx, y: s.b.y + dy)
         case 3:
-            guard let s = m.selected else { return }
-            let fixed = CGPoint(x: corner % 2 == 1 ? start.minX : start.maxX, y: corner / 2 == 1 ? start.minY : start.maxY)
-            let n = norm(p, ir)
-            let r = CGRect(x: min(fixed.x, n.x), y: min(fixed.y, n.y), width: abs(n.x - fixed.x), height: abs(n.y - fixed.y))
-            if r.width > 0.01 && r.height > 0.01 {
-                s.rect = r.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-                m.changed()
+            guard let s = startMark, let i = m.selectedIndex else { return }
+            if s.kind == .arrow {
+                if handleIndex == 0 { m.marks[i].a = n } else { m.marks[i].b = n }
+            } else {
+                // Corner handles: 0 a, 1 (b.x, a.y), 2 (a.x, b.y), 3 b.
+                var a = s.a, b = s.b
+                if handleIndex == 0 || handleIndex == 2 { a.x = n.x } else { b.x = n.x }
+                if handleIndex == 0 || handleIndex == 1 { a.y = n.y } else { b.y = n.y }
+                m.marks[i].a = a
+                m.marks[i].b = b
             }
         default:
             break
         }
     }
 
-    private func up(_ ir: CGRect) {
-        if mode == 1, draft.width > 8, draft.height > 8, let kind = m.tool.kind {
-            let a = MSAnnotation(kind, rect: normRect(draft, ir))
-            if let t = m.effectTarget, t.kind == kind {  // the look set up in the inspector
-                for k in ["liquid", "blur", "radius", "tint", "rim", "shadow", "dim", "feather", "color", "variant"] {
-                    a.setValue(t.value(forKey: k), forKey: k)
-                }
-            }
-            m.annotations.append(a)
+    private func up() {
+        if mode == 1, let d = draft, hypot(d.b.x - d.a.x, d.b.y - d.a.y) > 0.01 {
+            m.marks.append(d)
             m.setTool(.select)
-            m.selected = a
-            m.changed()
+            m.selectedID = d.id
         }
         mode = 0
-        origin = CGPoint(x: -1, y: -1)
-        draft = .zero
+        draft = nil
+        startMark = nil
     }
 }
 
@@ -593,7 +542,32 @@ struct Inspector: View {
                     Slider(value: m.bind(\.cursorScale), in: 0.6...3) { Text("Size") }
                 }
             } else {
-                EffectSection(m: m)
+                Section {
+                    LabeledContent("Color") {
+                        HStack(spacing: 6) {
+                            ForEach(markColors.indices, id: \.self) { i in
+                                Button { m.colorBinding.wrappedValue = i } label: {
+                                    Circle()
+                                        .fill(markColors[i].color)
+                                        .frame(width: 16, height: 16)
+                                        .overlay(Circle().strokeBorder(.black.opacity(0.15), lineWidth: 0.5))
+                                        .padding(2)
+                                        .overlay(Circle().strokeBorder(Color.accentColor,
+                                                                       lineWidth: m.colorBinding.wrappedValue == i ? 2 : 0))
+                                }
+                                .buttonStyle(.plain)
+                                .help(markColors[i].name)
+                            }
+                        }
+                    }
+                    Slider(value: m.widthBinding, in: 2...14) { Text("Line width") }
+                } header: {
+                    Text(m.selected.map { $0.kind == .circle ? "Circle" : "Arrow" } ?? "Circles and arrows")
+                } footer: {
+                    Text(m.selected == nil
+                         ? "Pick Circle (O) or Arrow (A) in the toolbar and drag over the image. Select one to change it; ⌫ deletes."
+                         : "Drag to move, drag the handles to reshape.")
+                }
             }
             Section {
                 LabeledContent("Use this look for new captures") {
@@ -603,7 +577,6 @@ struct Inspector: View {
         }
         .formStyle(.grouped)
         .controlSize(.small)
-        .id(m.revision)
     }
 }
 
@@ -612,10 +585,9 @@ struct Swatches: View {
     var body: some View {
         HStack(spacing: 8) {
             ForEach(0..<MSBackgroundCount(), id: \.self) { i in
-                let c = colors(i)
-                Button { m.style.background = i; m.changed() } label: {
+                Button { m.style.background = i; m.restyle() } label: {
                     Circle()
-                        .fill(LinearGradient(colors: c, startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .fill(LinearGradient(colors: colors(i), startPoint: .topLeading, endPoint: .bottomTrailing))
                         .frame(width: 22, height: 22)
                         .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 0.5))
                         .padding(2)
@@ -635,58 +607,6 @@ struct Swatches: View {
     }
 }
 
-struct EffectSection: View {
-    @ObservedObject var m: EditorModel
-
-    private func params(_ kind: MSAnnotationKind) -> [(key: String, label: String, min: Double, max: Double)] {
-        MSAnnotationParamList(kind).map { d in
-            (d["key"] as? String ?? "", d["label"] as? String ?? "", (d["min"] as? NSNumber)?.doubleValue ?? 0,
-             (d["max"] as? NSNumber)?.doubleValue ?? 1)
-        }
-    }
-
-    var body: some View {
-        if let t = m.effectTarget {
-            Section {
-                if t.kind == .annotateGlass {
-                    Picker("Glass", selection: m.intParam("variant")) {
-                        Text("Clear").tag(0)
-                        Text("Regular").tag(1)
-                    }
-                    .pickerStyle(.segmented)
-                }
-                if t.kind == .annotateHighlight {
-                    Picker("Color", selection: m.intParam("color")) {
-                        ForEach(Array(MSHighlightColorNames().enumerated()), id: \.offset) { i, name in Text(name).tag(i) }
-                    }
-                }
-                ForEach(params(t.kind), id: \.key) { p in
-                    Slider(value: m.param(p.key), in: p.min...p.max) { Text(p.label) }
-                }
-                LabeledContent("Standard look") { Button("Reset") { m.resetEffect() } }
-            } header: {
-                Text(MSAnnotationName(t.kind))
-            } footer: {
-                Text(t === m.selected ? "Changes apply to the selected effect and to new ones of this kind."
-                                      : "Drag over the image to add one with this look.")
-            }
-        } else {
-            Section {
-                LabeledContent("Effects on this image") {
-                    HStack {
-                        Text("\(m.annotations.count)").foregroundStyle(.secondary)
-                        Button("Remove All") { m.removeAll() }.disabled(m.annotations.isEmpty)
-                    }
-                }
-            } header: {
-                Text("Effects")
-            } footer: {
-                Text("Pick Glass, Frost, Spotlight or Highlight in the toolbar, then drag over what you want to show off. Select an effect to tune it.")
-            }
-        }
-    }
-}
-
 // ---- Window content ----
 
 struct EditorView: View {
@@ -702,7 +622,7 @@ struct EditorView: View {
                     .padding(28)
                     .background(Color(nsColor: .underPageBackgroundColor))
             } else {
-                Canvas(m: m)
+                CanvasView(m: m)
             }
         }
         .frame(minWidth: 560, minHeight: 420)
@@ -724,8 +644,8 @@ struct EditorView: View {
                 }
                 ToolbarItem(placement: .principal) {
                     Button { m.deleteSelected() } label: { Label("Delete", systemImage: "trash") }
-                        .disabled(m.selected == nil)
-                        .help("Delete the selected effect (⌫)")
+                        .disabled(m.selectedID == nil)
+                        .help("Delete the selected mark (⌫)")
                 }
             }
             ToolbarItemGroup(placement: .primaryAction) {
@@ -738,7 +658,6 @@ struct EditorView: View {
                         .help("Copy the image (⌘C)")
                 }
                 Button { m.export() } label: { Label("Export", systemImage: "square.and.arrow.up") }
-                    .buttonStyle(.borderedProminent)
                     .help(m.isVideo ? "Export as MP4" : "Export as PNG")
             }
             ToolbarItem(placement: .primaryAction) {
@@ -769,9 +688,10 @@ enum EditorWindow {
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.toolbarStyle = .unified
         w.isReleasedWhenClosed = false
+        w.tabbingMode = .disallowed
         w.setContentSize(NSSize(width: 1180, height: 760))
         w.center()
-        w.tabbingMode = .disallowed
+        w.title = m.title
         m.window = w
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
             MainActor.assumeIsolated { m.player?.pause() }
@@ -784,6 +704,23 @@ enum EditorWindow {
 
 // ---- Selftest hook (dev.m) ----
 
+/// One of our own windows, as the window server draws it.
+@MainActor
+func captureWindow(_ w: NSWindow) async -> CGImage? {
+    do {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let win = content.windows.first(where: { $0.windowID == CGWindowID(w.windowNumber) }) else { return nil }
+        let cfg = SCStreamConfiguration()
+        cfg.width = Int(w.frame.width * w.backingScaleFactor)
+        cfg.height = Int(w.frame.height * w.backingScaleFactor)
+        cfg.showsCursor = false
+        cfg.ignoreShadowsSingleWindow = true
+        return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win), configuration: cfg)
+    } catch {
+        return nil
+    }
+}
+
 @_cdecl("MSUISelftestWindows")
 public func MSUISelftestWindows(_ dir: NSString, _ shot: CGImage) {
     MainActor.assumeIsolated {
@@ -791,32 +728,23 @@ public func MSUISelftestWindows(_ dir: NSString, _ shot: CGImage) {
         app.setActivationPolicy(.accessory)
         SettingsWindow.show()
         let m = EditorModel(image: shot, pixelScale: 1)
-        m.annotations = [
-            MSAnnotation(.annotateGlass, rect: CGRect(x: 0.26, y: 0.42, width: 0.22, height: 0.22)),
-            MSAnnotation(.annotateFrost, rect: CGRect(x: 0.63, y: 0.40, width: 0.30, height: 0.25)),
+        m.marks = [
+            Mark(kind: .circle, a: CGPoint(x: 0.24, y: 0.40), b: CGPoint(x: 0.50, y: 0.66), color: 0, width: 5),
+            Mark(kind: .arrow, a: CGPoint(x: 0.80, y: 0.85), b: CGPoint(x: 0.53, y: 0.62), color: 0, width: 5),
         ]
+        m.selectedID = m.marks[1].id
         EditorWindow.open(m)
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 1.2))
         let out = URL(fileURLWithPath: dir as String)
+        try? m.stillPNG()?.write(to: out.appendingPathComponent("marked.png"))
         var done = false
         Task { @MainActor in
             var n = 0
             for w in app.windows where w.isVisible {
-                if let img = await GlassBaker.capture(w) {
+                if let img = await captureWindow(w) {
                     try? MSPNGData(img).write(to: out.appendingPathComponent("window-\(n)-\(w.title.prefix(10).replacingOccurrences(of: " ", with: "_")).png"))
                 }
                 n += 1
-            }
-            var full = MSLayout()
-            for (variant, name) in [(0, "clear"), (1, "regular")] {
-                for a in m.annotations where a.kind == .annotateGlass { a.variant = variant }
-                if let base = MSRenderStill(shot, 1, m.annotations, m.style, m.exportWidth, true, &full),
-                   let baked = await GlassBaker.bake(base: base, layout: full, glass: m.glass) {
-                    try? MSPNGData(baked).write(to: out.appendingPathComponent("glass-real-\(name).png"))
-                    print("glass: captured real Liquid Glass (\(name)) \(baked.width)x\(baked.height)")
-                } else {
-                    print("glass: couldn't capture")
-                }
             }
             done = true
         }

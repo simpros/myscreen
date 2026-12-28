@@ -10,7 +10,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class MSAnnotation;
 
 // ---- The Blood core (main.blood exports), resolved in the main executable at runtime. ----
 uint64_t MSCorePlanFrameCount(double duration, double fps);
@@ -98,12 +97,11 @@ void MSTakeScreenshot(MSTarget *target, void (^done)(CGImageRef _Nullable image,
 /// A screenshot as the editor works on it: at least Retina density, so effects stay crisp.
 /// Low-density captures are upscaled (Lanczos); returns the image, its size and its pixels per point.
 CIImage *MSWorkImage(CGImageRef image, double pixel_scale, CGSize *size, double *work_scale);
-/// The styled PNG for a screenshot with the default look (no effects).
+/// The styled PNG for a screenshot with the default look (no marks).
 NSData *MSStyledPNG(CGImageRef image, double pixel_scale, MSStyle *style);
-/// A screenshot rendered `out_w` pixels wide with its effects. Glass is left out when `skip_glass`
-/// (the UI draws real Liquid Glass over it instead). Returns the image; fills `layout`.
-CGImageRef _Nullable MSRenderStill(CGImageRef image, double pixel_scale, NSArray<MSAnnotation *> *annotations,
-                                   MSStyle *style, double out_w, BOOL skip_glass, MSLayout *_Nullable layout) CF_RETURNS_RETAINED;
+/// A screenshot rendered `out_w` pixels wide in this style. Fills `layout`. Safe off the main thread.
+CGImageRef _Nullable MSRenderStill(CGImageRef image, double pixel_scale, MSStyle *style, double out_w,
+                                   MSLayout *_Nullable layout) CF_RETURNS_RETAINED;
 /// The full-size output width for a screenshot in this style.
 double MSStillExportWidth(CGImageRef image, double pixel_scale, MSStyle *style);
 NSData *MSPNGData(CGImageRef image);
@@ -146,36 +144,6 @@ MSShortcut MSShortcutFromEvent(NSEvent *e, BOOL *valid);
 void MSHotkeysInstall(void (^handler)(MSAction action));
 void MSHotkeysRegister(void);
 void MSHotkeysPause(void);
-
-// ---- Annotations (annotate.m). ----
-typedef NS_ENUM(NSInteger, MSAnnotationKind) { MSAnnotateGlass = 1, MSAnnotateFrost, MSAnnotateSpotlight, MSAnnotateHighlight };
-@interface MSAnnotation : NSObject <NSCopying>
-@property MSAnnotationKind kind;
-@property CGRect rect;  // normalized to the source image, top-left origin
-// Look. Which ones an effect uses: see MSAnnotationParams.
-@property double liquid;    // glass: how far the liquid refraction reaches in from the edge, 0..1
-@property double magnify;   // (unused; kept so older saved looks still load)
-@property double blur;      // glass/frost: blur; spotlight: background blur (points)
-@property double radius;    // corner roundness, 0 (square) .. 1 (pill)
-@property double tint;      // glass: brightness; frost: whiteness; highlight: opacity
-@property double rim;       // edge light, 0..1
-@property double shadow;    // 0..1
-@property double dim;       // spotlight: how dark the rest gets
-@property double feather;   // spotlight: edge softness (points)
-@property NSInteger color;  // highlight: index into MSHighlightColors
-@property NSInteger variant; // glass: 0 clear, 1 regular (real Liquid Glass, drawn by the UI)
-/// A new effect with the last look used for its kind.
-+ (instancetype)annotation:(MSAnnotationKind)kind rect:(CGRect)rect;
-/// Remember this look for the next effect of the same kind.
-- (void)saveAsKindDefault;
-@end
-
-/// The sliders an effect kind exposes: dictionaries with "key", "label", "min", "max".
-NSArray<NSDictionary *> *MSAnnotationParamList(MSAnnotationKind kind);
-NSArray<NSString *> *MSHighlightColorNames(void);
-/// Draw annotations onto a source image. `scale` is source pixels per point (sizes rims, blurs, radii).
-CIImage *MSApplyAnnotations(CIImage *src, NSArray<MSAnnotation *> *annotations, double scale);
-NSString *MSAnnotationName(MSAnnotationKind kind);
 
 // ---- App helpers (prefs.m). ----
 NSString *MSScreenshotName(void);

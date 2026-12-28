@@ -24,16 +24,13 @@ double MSStillExportWidth(CGImageRef image, double pixel_scale, MSStyle *style) 
     return 2.0 * round(s.width * (1.0 + 2.0 * pad) / 2.0);
 }
 
-CGImageRef MSRenderStill(CGImageRef image, double pixel_scale, NSArray<MSAnnotation *> *annotations, MSStyle *style,
-                         double out_w, BOOL skip_glass, MSLayout *layout) {
+CGImageRef MSRenderStill(CGImageRef image, double pixel_scale, MSStyle *style, double out_w, MSLayout *layout) {
     CGSize size;
     double scale;
     CIImage *work = MSWorkImage(image, pixel_scale, &size, &scale);
-    NSArray *anns = skip_glass ? [annotations filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:
-        ^BOOL(MSAnnotation *a, NSDictionary *b) { (void)b; return a.kind != MSAnnotateGlass; }]] : annotations;
     MSLayout L = MSComputeLayout(size, style, out_w);
     if (layout) *layout = L;
-    CIImage *out = MSRender(MSApplyAnnotations(work, anns, scale), style, L, NULL, scale);
+    CIImage *out = MSRender(work, style, L, NULL, scale);
     return [MSSharedContext() createCGImage:out fromRect:out.extent];
 }
 
@@ -43,7 +40,7 @@ NSData *MSPNGData(CGImageRef image) {
 }
 
 NSData *MSStyledPNG(CGImageRef image, double pixel_scale, MSStyle *style) {
-    CGImageRef out = MSRenderStill(image, pixel_scale, @[], style, MSStillExportWidth(image, pixel_scale, style), NO, NULL);
+    CGImageRef out = MSRenderStill(image, pixel_scale, style, MSStillExportWidth(image, pixel_scale, style), NULL);
     NSData *png = out ? MSPNGData(out) : [NSData data];
     if (out) CGImageRelease(out);
     return png;

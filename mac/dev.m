@@ -95,51 +95,9 @@ int32_t ms_dev_selftest_impl(const uint8_t *dir_bytes, size_t len) {
         CGImageRelease(still);
         if (![png writeToFile:[dir stringByAppendingPathComponent:@"still.png"] atomically:YES]) return 1;
 
-        // 1b. Every annotation effect, on a styled background.
+        // 1b. The SwiftUI windows and a marked-up export.
         {
             CGImageRef shot = synthetic_frame(1440, 900, 1.0);
-            MSStyle *fancy = [MSStyle new];
-            fancy.backgroundEnabled = YES;
-            NSArray *anns = @[
-                [MSAnnotation annotation:MSAnnotateSpotlight rect:CGRectMake(0.23, 0.08, 0.38, 0.30)],
-                [MSAnnotation annotation:MSAnnotateGlass rect:CGRectMake(0.26, 0.42, 0.22, 0.22)],
-                [MSAnnotation annotation:MSAnnotateFrost rect:CGRectMake(0.63, 0.40, 0.30, 0.25)],
-                [MSAnnotation annotation:MSAnnotateHighlight rect:CGRectMake(0.42, 0.80, 0.12, 0.04)],
-            ];
-            CGSize ws;
-            double wscale;
-            CIImage *work = MSWorkImage(shot, 1.0, &ws, &wscale);  // a 1x capture, worked on at 2x
-            CIImage *a = MSApplyAnnotations(work, anns, wscale);
-            MSLayout AL = MSComputeLayout(ws, fancy, ws.width * 1.16);
-            CIImage *ao = MSRender(a, fancy, AL, NULL, wscale);
-            CGColorSpaceRef acs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            NSData *apng = [MSSharedContext() PNGRepresentationOfImage:ao format:kCIFormatRGBA8 colorSpace:acs options:@{}];
-            CGColorSpaceRelease(acs);
-            [apng writeToFile:[dir stringByAppendingPathComponent:@"annotated.png"] atomically:YES];
-            // The same effects with non-default looks, to check the parameters take effect.
-            for (MSAnnotation *x in anns) {
-                x.liquid = 1.0; x.blur = x.kind == MSAnnotateFrost ? 50 : 3; x.radius = 1.0; x.tint = 0.5;
-                x.rim = 0.3; x.shadow = 1.0; x.dim = 0.85; x.feather = 20; x.color = 1;
-            }
-            CIImage *t = MSRender(MSApplyAnnotations(work, anns, wscale), fancy, AL, NULL, wscale);
-            CGColorSpaceRef tcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            [[MSSharedContext() PNGRepresentationOfImage:t format:kCIFormatRGBA8 colorSpace:tcs options:@{}]
-                writeToFile:[dir stringByAppendingPathComponent:@"annotated-tuned.png"] atomically:YES];
-            CGColorSpaceRelease(tcs);
-
-            // Glass close-ups over detailed content: liquid 0.15, 0.5 (default), 1.0.
-            for (NSNumber *lv in @[@0.15, @0.5, @1.0]) {
-                MSAnnotation *g = [MSAnnotation annotation:MSAnnotateGlass rect:CGRectMake(0.30, 0.25, 0.42, 0.45)];
-                g.liquid = lv.doubleValue;
-                g.radius = 0.5;
-                CIImage *gi = [MSApplyAnnotations(work, @[g], wscale) imageByCroppingToRect:CGRectMake(700, 500, 1600, 1000)];
-                CGColorSpaceRef gcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                [[MSSharedContext() PNGRepresentationOfImage:gi format:kCIFormatRGBA8 colorSpace:gcs options:@{}]
-                    writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"glass-%.2f.png", lv.doubleValue]] atomically:YES];
-                CGColorSpaceRelease(gcs);
-            }
-
-            // The real SwiftUI windows, drawn to PNGs (they flash on screen briefly).
             if (MSUISelftestWindows) MSUISelftestWindows(dir, shot);
             CGImageRelease(shot);
         }

@@ -4,7 +4,7 @@ Polished screenshots and screen recordings for macOS, for showing new features t
 
 - **Capture bar** in native Liquid Glass (macOS 26+): pick the entire screen, a window (hover and click), or an area (drag).
 - **Screenshots** land in an editor. Out of the box you get the plain capture; switch on **Background** for a gradient, padding, rounded corners and a soft shadow.
-- **Effects** from the tools in the window toolbar: **Glass** (Apple's real Liquid Glass, Clear or Regular, exported exactly as shown), **Frost** (frosted panel, also for hiding sensitive data), **Spotlight** (dims everything else) and **Highlight** (highlighter pen). Drag to add; select, move, resize, ⌫ to delete. Keys: V G F S H. Every effect is tunable in the inspector (glass: style and roundness; frost: blur, whiteness, edge light, shadow; spotlight: dim, blur, feather; highlighter color and opacity); the look you set becomes the default for the next one.
+- **Circles and arrows** from the tools in the window toolbar (keys V, O, A): drag to draw, select to move or reshape by the handles, ⌫ to delete. Color and line width in the inspector; your last choice is used for the next one.
 - **Recordings** hide the real cursor and redraw a smoothed one. The camera **zooms toward your clicks automatically** and eases back out. Click ripples show where you clicked. Zoom amount, zoom speed and how long it lingers are adjustable. Export as MP4 at 1080p, 1440p or 4K.
 - Native SwiftUI interface: System Settings-style Settings, a Preview-style editor with toolbar tools and an inspector, Liquid Glass capture bar and HUD.
 
@@ -42,7 +42,7 @@ blood build myscreen.main -o build/myscreen
 ./build/myscreen --selftest /tmp/ms          # render synthetic captures through the real pipeline
 ```
 
-`--selftest` needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and the Liquid Glass export (`glass-real-*.png`), so you can check changes by eye.
+`--selftest` needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and a marked-up export (`marked.png`), so you can check changes by eye.
 
 ## How it's built
 
@@ -54,10 +54,9 @@ blood build myscreen.main -o build/myscreen
 | Launcher | `mac/shim.c` | Loads `libMyScreenUI.dylib` from the app bundle and hands over |
 | App shell | `ui/App.swift` | Menu bar item, Liquid Glass capture bar, countdown, recording HUD, hotkeys |
 | Settings | `ui/Settings.swift` | System Settings-style window: sidebar, grouped forms, shortcut recorder |
-| Editor | `ui/Editor.swift` | Canvas, toolbar tools, inspector, real Liquid Glass (captured for export), PNG/MP4 export |
+| Editor | `ui/Editor.swift` | Canvas with live vector circles/arrows, toolbar tools, inspector, PNG/MP4 export |
 | Capture | `mac/capture.m` | Window/area picker, ScreenCaptureKit screenshots and `SCRecordingOutput` recording, cursor tracking |
 | Rendering | `mac/render.m`, `mac/engine.m` | One Core Image pipeline, used for preview (`AVVideoCompositing`) and export |
-| Effects | `mac/annotate.m` | Frost, spotlight and highlight, rendered with Core Image |
 | Prefs, shortcuts | `mac/prefs.m`, `mac/shortcut.m` | Preferences, global hotkeys, shortcut storage |
 
 Blood calls into `ms_app_run`. The native side calls back into the Blood exports on the main thread only. The compositor reads a precomputed frame track, so Blood code never runs on AVFoundation's render threads.
