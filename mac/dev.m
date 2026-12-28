@@ -20,6 +20,11 @@ static CGImageRef synthetic_frame(size_t w, size_t h, double t) {
             CGContextFillRect(c, card);
             CGContextSetRGBFillColor(c, 0.29 + 0.1 * col, 0.4, 0.85 - 0.15 * r, 1);
             CGContextFillRect(c, CGRectMake(card.origin.x + 12, card.origin.y + 12, card.size.width * 0.5, 14));
+            CGContextSetRGBFillColor(c, 0.2, 0.22, 0.26, 1);
+            for (int l = 0; l < 5; l++) {
+                CGContextFillRect(c, CGRectMake(card.origin.x + 12, card.origin.y + card.size.height - 24 - l * 16,
+                                                card.size.width * (0.85 - 0.12 * (l % 3)), 5));
+            }
         }
     }
     CGContextSetRGBFillColor(c, 0.95, 0.3, 0.4, 0.85);
@@ -98,23 +103,38 @@ int32_t ms_dev_selftest(const uint8_t *dir_bytes, size_t len) {
                 [MSAnnotation annotation:MSAnnotateFrost rect:CGRectMake(0.63, 0.40, 0.30, 0.25)],
                 [MSAnnotation annotation:MSAnnotateHighlight rect:CGRectMake(0.42, 0.80, 0.12, 0.04)],
             ];
-            CIImage *a = MSApplyAnnotations([CIImage imageWithCGImage:shot], anns, 1.0);
-            MSLayout AL = MSComputeLayout(CGSizeMake(1440, 900), fancy, 1440 * 1.16);
-            CIImage *ao = MSRender(a, fancy, AL, NULL, 1.0);
+            CGSize ws;
+            double wscale;
+            CIImage *work = MSWorkImage(shot, 1.0, &ws, &wscale);  // a 1x capture, worked on at 2x
+            CIImage *a = MSApplyAnnotations(work, anns, wscale);
+            MSLayout AL = MSComputeLayout(ws, fancy, ws.width * 1.16);
+            CIImage *ao = MSRender(a, fancy, AL, NULL, wscale);
             CGColorSpaceRef acs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             NSData *apng = [MSSharedContext() PNGRepresentationOfImage:ao format:kCIFormatRGBA8 colorSpace:acs options:@{}];
             CGColorSpaceRelease(acs);
             [apng writeToFile:[dir stringByAppendingPathComponent:@"annotated.png"] atomically:YES];
             // The same effects with non-default looks, to check the parameters take effect.
             for (MSAnnotation *x in anns) {
-                x.magnify = 1.4; x.blur = x.kind == MSAnnotateFrost ? 50 : 3; x.radius = 1.0; x.tint = 0.5;
+                x.liquid = 1.0; x.blur = x.kind == MSAnnotateFrost ? 50 : 3; x.radius = 1.0; x.tint = 0.5;
                 x.rim = 0.3; x.shadow = 1.0; x.dim = 0.85; x.feather = 20; x.color = 1;
             }
-            CIImage *t = MSRender(MSApplyAnnotations([CIImage imageWithCGImage:shot], anns, 1.0), fancy, AL, NULL, 1.0);
+            CIImage *t = MSRender(MSApplyAnnotations(work, anns, wscale), fancy, AL, NULL, wscale);
             CGColorSpaceRef tcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             [[MSSharedContext() PNGRepresentationOfImage:t format:kCIFormatRGBA8 colorSpace:tcs options:@{}]
                 writeToFile:[dir stringByAppendingPathComponent:@"annotated-tuned.png"] atomically:YES];
             CGColorSpaceRelease(tcs);
+
+            // Glass close-ups over detailed content: liquid 0.15, 0.5 (default), 1.0.
+            for (NSNumber *lv in @[@0.15, @0.5, @1.0]) {
+                MSAnnotation *g = [MSAnnotation annotation:MSAnnotateGlass rect:CGRectMake(0.30, 0.25, 0.42, 0.45)];
+                g.liquid = lv.doubleValue;
+                g.radius = 0.5;
+                CIImage *gi = [MSApplyAnnotations(work, @[g], wscale) imageByCroppingToRect:CGRectMake(700, 500, 1600, 1000)];
+                CGColorSpaceRef gcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                [[MSSharedContext() PNGRepresentationOfImage:gi format:kCIFormatRGBA8 colorSpace:gcs options:@{}]
+                    writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"glass-%.2f.png", lv.doubleValue]] atomically:YES];
+                CGColorSpaceRelease(gcs);
+            }
 
             // The real windows, drawn to PNGs (they flash on screen briefly).
             [NSApplication sharedApplication];

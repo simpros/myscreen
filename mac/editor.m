@@ -690,7 +690,11 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
 
 // ---- Rendering ----
 
-- (CGSize)imagePixels { return CGSizeMake(CGImageGetWidth(self.image), CGImageGetHeight(self.image)); }
+- (CGSize)imagePixels {
+    CGSize s;
+    MSWorkImage(self.image, self.pixelScale, &s, NULL);
+    return s;
+}
 
 - (double)stillExportWidth {
     double pad = self.style.backgroundEnabled ? self.style.padding : 0;
@@ -698,8 +702,11 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
 }
 
 - (CIImage *)stillOutputWidth:(double)out_w layout:(MSLayout *)layout {
-    CIImage *src = MSApplyAnnotations([CIImage imageWithCGImage:self.image], self.annotations, self.pixelScale);
-    MSLayout L = MSComputeLayout(self.imagePixels, self.style, out_w);
+    CGSize size;
+    double scale;
+    CIImage *work = MSWorkImage(self.image, self.pixelScale, &size, &scale);
+    CIImage *src = MSApplyAnnotations(work, self.annotations, scale);
+    MSLayout L = MSComputeLayout(size, self.style, out_w);
     if (layout) *layout = L;
     return MSRender(src, self.style, L, NULL, self.pixelScale);
 }
@@ -926,12 +933,31 @@ void MSOpenRecordingEditor(MSRecording *rec) {
 }
 
 NSData *MSStyledPNG(CGImageRef image, double pixel_scale, MSStyle *style) {
-    CGSize px = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
+    CGSize px;
+    double scale;
+    CIImage *work = MSWorkImage(image, pixel_scale, &px, &scale);
     double pad = style.backgroundEnabled ? style.padding : 0;
     double out_w = 2.0 * round(px.width * (1.0 + 2.0 * pad) / 2.0);
-    CIImage *out = MSRender([CIImage imageWithCGImage:image], style, MSComputeLayout(px, style, out_w), NULL, pixel_scale);
+    CIImage *out = MSRender(work, style, MSComputeLayout(px, style, out_w), NULL, scale);
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     NSData *png = [MSSharedContext() PNGRepresentationOfImage:out format:kCIFormatRGBA8 colorSpace:cs options:@{}];
     CGColorSpaceRelease(cs);
     return png;
+}
+
+CIImage *MSWorkImage(CGImageRef image, double pixel_scale, CGSize *size, double *work_scale) {
+    double ps = pixel_scale > 0 ? pixel_scale : 1;
+    double f = ps >= 2 ? 1 : 2.0 / ps;
+    CIImage *img = [CIImage imageWithCGImage:image];
+    CGSize s = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
+    if (f > 1.001) {
+        img = [img imageByApplyingFilter:@"CILanczosScaleTransform" withInputParameters:@{
+            kCIInputScaleKey: @(f), kCIInputAspectRatioKey: @1.0}];
+        s = CGSizeMake(round(s.width * f), round(s.height * f));
+        // Snap to whole pixels so effects line up exactly.
+        img = [img imageByCroppingToRect:CGRectMake(0, 0, s.width, s.height)];
+    }
+    if (size) *size = s;
+    if (work_scale) *work_scale = ps * f;
+    return img;
 }

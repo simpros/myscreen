@@ -94,6 +94,9 @@ void MSTakeScreenshot(MSTarget *target, void (^done)(CGImageRef _Nullable image,
 void MSOpenImageEditor(CGImageRef image, double pixel_scale);
 void MSOpenRecordingEditor(MSRecording *rec);
 
+/// A screenshot as the editor works on it: at least Retina density, so effects stay crisp.
+/// Low-density captures are upscaled (Lanczos); returns the image, its size and its pixels per point.
+CIImage *MSWorkImage(CGImageRef image, double pixel_scale, CGSize *size, double *work_scale);
 /// The styled PNG for a screenshot, as the editor would export it.
 NSData *MSStyledPNG(CGImageRef image, double pixel_scale, MSStyle *style);
 
@@ -145,7 +148,8 @@ typedef NS_ENUM(NSInteger, MSAnnotationKind) { MSAnnotateGlass = 1, MSAnnotateFr
 @property MSAnnotationKind kind;
 @property CGRect rect;  // normalized to the source image, top-left origin
 // Look. Which ones an effect uses: see MSAnnotationParams.
-@property double magnify;   // glass: lens magnification
+@property double liquid;    // glass: how far the liquid refraction reaches in from the edge, 0..1
+@property double magnify;   // (unused; kept so older saved looks still load)
 @property double blur;      // glass/frost: blur; spotlight: background blur (points)
 @property double radius;    // corner roundness, 0 (square) .. 1 (pill)
 @property double tint;      // glass: brightness; frost: whiteness; highlight: opacity
