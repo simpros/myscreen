@@ -228,6 +228,9 @@ static MSPicker *g_picker;
         w.backgroundColor = NSColor.clearColor;
         w.level = NSScreenSaverWindowLevel;
         w.acceptsMouseMovedEvents = YES;
+        // Set explicitly: otherwise clicks on transparent pixels (the hole over the highlighted
+        // window) fall through to the window underneath instead of reaching the picker.
+        w.ignoresMouseEvents = NO;
         w.releasedWhenClosed = NO;
         w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         MSPickerView *v = [[MSPickerView alloc] initWithFrame:NSMakeRect(0, 0, s.frame.size.width, s.frame.size.height)];
