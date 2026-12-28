@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["ms_*"]
         macos: Link {
-            c_sources: ["mac/app.m", "mac/capture.m", "mac/editor.m", "mac/render.m", "mac/dev.m"]
+            c_sources: ["mac/app.m", "mac/capture.m", "mac/editor.m", "mac/render.m", "mac/settings.m", "mac/dev.m"]
             include_dirs: ["mac"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wno-unused-parameter"]
             frameworks: [
@@ -19,6 +19,7 @@ Package {
                 "CoreMedia",
                 "CoreVideo",
                 "QuartzCore",
+                "ServiceManagement",
                 "ScreenCaptureKit",
                 "UniformTypeIdentifiers",
             ]

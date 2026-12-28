@@ -34,6 +34,10 @@ int32_t ms_layout(double src_w, double src_h, double padding, double aspect, dou
 @property BOOL showCursor;
 @property double cursorScale;     // 0.5..3
 @property BOOL ripple;
+/// The style new captures start with (saved in user defaults).
++ (MSStyle *)savedDefault;
+- (void)saveAsDefault;
++ (void)resetDefault;
 @end
 
 typedef struct { NSString *name; double r0, g0, b0, r1, g1, b1; } MSBackground;
@@ -86,6 +90,20 @@ void MSTakeScreenshot(MSTarget *target, void (^done)(CGImageRef _Nullable image,
 // ---- Editor. ----
 void MSOpenImageEditor(CGImageRef image, double pixel_scale);
 void MSOpenRecordingEditor(MSRecording *rec);
+
+/// The styled PNG for a screenshot, as the editor would export it.
+NSData *MSStyledPNG(CGImageRef image, double pixel_scale, MSStyle *style);
+
+// ---- Settings (settings.m). ----
+typedef NS_ENUM(NSInteger, MSAfterScreenshot) { MSAfterOpenEditor, MSAfterCopy, MSAfterSave };
+MSAfterScreenshot MSPrefAfterScreenshot(void);
+NSInteger MSPrefCountdown(void);  // seconds, 0 = off
+BOOL MSPrefPlaySound(void);
+typedef struct { uint32_t keyCode; uint32_t carbonModifiers; NSString *key; NSEventModifierFlags flags; NSString *label; } MSHotkey;
+MSHotkey MSPrefHotkey(void);
+void MSShowSettings(void);
+/// Posted when a setting that the app shell reflects (hotkey) changes.
+extern NSNotificationName const MSSettingsChanged;
 
 // ---- App helpers. ----
 void MSEditorsChanged(void);

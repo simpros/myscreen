@@ -29,6 +29,29 @@ __attribute__((weak)) int32_t ms_layout(double sw, double sh, double p, double a
     s.cursorScale = _cursorScale; s.ripple = _ripple;
     return s;
 }
+
+static NSString *const kStyleKey = @"defaultStyle";
+static NSArray<NSString *> *style_keys(void) {
+    return @[@"background", @"padding", @"radius", @"shadow", @"aspect", @"autoZoom", @"zoom",
+             @"smoothCursor", @"showCursor", @"cursorScale", @"ripple"];
+}
+
++ (MSStyle *)savedDefault {
+    MSStyle *s = [MSStyle new];
+    NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:kStyleKey];
+    for (NSString *k in style_keys()) {
+        id v = d[k];
+        if ([v isKindOfClass:NSNumber.class]) [s setValue:v forKey:k];
+    }
+    if (s.background < 0 || s.background >= MSBackgroundCount()) s.background = 0;
+    return s;
+}
+
+- (void)saveAsDefault {
+    [NSUserDefaults.standardUserDefaults setObject:[self dictionaryWithValuesForKeys:style_keys()] forKey:kStyleKey];
+}
+
++ (void)resetDefault { [NSUserDefaults.standardUserDefaults removeObjectForKey:kStyleKey]; }
 @end
 
 static const MSBackground kBackgrounds[] = {

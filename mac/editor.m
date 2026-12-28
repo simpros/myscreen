@@ -65,7 +65,7 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
     w.releasedWhenClosed = NO;
     w.tabbingMode = NSWindowTabbingModeDisallowed;
     if ((self = [super initWithWindow:w])) {
-        _style = [MSStyle new];
+        _style = [MSStyle savedDefault];
         _swatches = [NSMutableArray array];
         w.delegate = self;
     }
@@ -92,6 +92,12 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
         self.imageView = [NSImageView new];
         self.imageView.imageScaling = NSImageScaleProportionallyUpOrDown;
         self.imageView.imageFrameStyle = NSImageFrameNone;
+        // Otherwise its intrinsic size (the full image) becomes the window's minimum size.
+        for (NSNumber *o in @[@(NSLayoutConstraintOrientationHorizontal), @(NSLayoutConstraintOrientationVertical)]) {
+            [self.imageView setContentCompressionResistancePriority:NSLayoutPriorityFittingSizeCompression - 1
+                                                     forOrientation:o.integerValue];
+            [self.imageView setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:o.integerValue];
+        }
         stage = self.imageView;
     }
     stage.translatesAutoresizingMaskIntoConstraints = NO;
@@ -196,6 +202,7 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
     [aspect addItemsWithTitles:@[@"Auto", @"16:9", @"4:3", @"1:1", @"9:16"]];
     aspect.target = self;
     aspect.action = @selector(setAspect:);
+    [aspect selectItemAtIndex:[self aspectIndex]];
     aspect.controlSize = NSControlSizeSmall;
     [items addObject:[self row:@"Aspect" control:aspect]];
 
@@ -211,6 +218,12 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
         [items addObject:[self row:@"Click ripple" control:[self toggle:self.style.ripple action:@selector(setRipple:)]]];
         [items addObject:[self row:@"Size" control:[self slider:self.style.cursorScale min:0.6 max:3 action:@selector(setCursorScale:)]]];
     }
+
+    [items addObject:[self spacer]];
+    NSButton *save = [NSButton buttonWithTitle:@"Save as Default" target:self action:@selector(saveDefault:)];
+    save.toolTip = @"Start new captures with this look";
+    save.controlSize = NSControlSizeSmall;
+    [items addObject:save];
 
     NSStackView *stack = [NSStackView stackViewWithViews:items];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -235,6 +248,22 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
 }
 
 // ---- Inspector actions ----
+
+- (NSInteger)aspectIndex {
+    static const double aspects[] = {0, 16.0 / 9.0, 4.0 / 3.0, 1.0, 9.0 / 16.0};
+    for (NSInteger i = 0; i < 5; i++) if (fabs(self.style.aspect - aspects[i]) < 0.001) return i;
+    return 0;
+}
+
+- (void)saveDefault:(NSButton *)b {
+    [self.style saveAsDefault];
+    b.title = @"Saved";
+    b.enabled = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        b.title = @"Save as Default";
+        b.enabled = YES;
+    });
+}
 
 - (void)pickBackground:(MSSwatch *)s {
     self.style.background = s.index;
@@ -341,13 +370,7 @@ static NSToolbarItemIdentifier const kReveal = @"reveal";
 
 // ---- Copy / export ----
 
-- (NSData *)pngData {
-    CIImage *out = [self stillOutputWidth:self.stillExportWidth];
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    NSData *png = [MSSharedContext() PNGRepresentationOfImage:out format:kCIFormatRGBA8 colorSpace:cs options:@{}];
-    CGColorSpaceRelease(cs);
-    return png;
-}
+- (NSData *)pngData { return MSStyledPNG(self.image, self.pixelScale, self.style); }
 
 - (void)copy:(id)sender {
     (void)sender;
@@ -494,4 +517,14 @@ void MSOpenRecordingEditor(MSRecording *rec) {
             });
         }];
     }];
+}
+
+NSData *MSStyledPNG(CGImageRef image, double pixel_scale, MSStyle *style) {
+    CGSize px = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
+    double out_w = 2.0 * round(px.width * (1.0 + 2.0 * style.padding) / 2.0);
+    CIImage *out = MSRender([CIImage imageWithCGImage:image], style, MSComputeLayout(px, style, out_w), NULL, pixel_scale);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    NSData *png = [MSSharedContext() PNGRepresentationOfImage:out format:kCIFormatRGBA8 colorSpace:cs options:@{}];
+    CGColorSpaceRelease(cs);
+    return png;
 }

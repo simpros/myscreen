@@ -5,15 +5,9 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 NSUInteger MSEditorCount(void);
+BOOL MSSettingsOpen(void);
 
 // ---- Helpers ----
-
-NSString *MSCaptureFolder(void) {
-    NSString *movies = NSSearchPathForDirectoriesInDomains(NSMoviesDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *dir = [movies stringByAppendingPathComponent:@"MyScreen"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return dir;
-}
 
 void MSShowError(NSString *title, NSError *error) {
     NSAlert *a = [NSAlert new];
@@ -35,7 +29,7 @@ void MSShowError(NSString *title, NSError *error) {
 
 void MSEditorsChanged(void) {
     // A menu bar app while capturing; a regular app (Dock icon, ⌘-Tab) while an editor is open.
-    NSApplicationActivationPolicy want = MSEditorCount() > 0 ? NSApplicationActivationPolicyRegular
+    NSApplicationActivationPolicy want = (MSEditorCount() > 0 || MSSettingsOpen()) ? NSApplicationActivationPolicyRegular
                                                              : NSApplicationActivationPolicyAccessory;
     if (NSApp.activationPolicy != want) NSApp.activationPolicy = want;
 }
@@ -157,6 +151,8 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
     NSMenu *appMenu = [NSMenu new];
     [appMenu addItemWithTitle:@"About MyScreen" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
     [appMenu addItem:NSMenuItem.separatorItem];
+    [appMenu addItemWithTitle:@"Settings…" action:@selector(showSettings) keyEquivalent:@","].target = self;
+    [appMenu addItem:NSMenuItem.separatorItem];
     [appMenu addItemWithTitle:@"Hide MyScreen" action:@selector(hide:) keyEquivalent:@"h"];
     [appMenu addItem:NSMenuItem.separatorItem];
     [appMenu addItemWithTitle:@"Quit MyScreen" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -202,15 +198,20 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
     b.image = [NSImage imageWithSystemSymbolName:@"record.circle" accessibilityDescription:@"MyScreen"];
     b.contentTintColor = nil;
     NSMenu *m = [NSMenu new];
-    NSMenuItem *cap = [m addItemWithTitle:@"New Capture" action:@selector(showBar) keyEquivalent:@"6"];
-    cap.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    MSHotkey hk = MSPrefHotkey();
+    NSMenuItem *cap = [m addItemWithTitle:@"New Capture" action:@selector(showBar) keyEquivalent:hk.key];
+    cap.keyEquivalentModifierMask = hk.flags;
     cap.target = self;
     [m addItemWithTitle:@"Open Recording…" action:@selector(openRecording:) keyEquivalent:@""].target = self;
     [m addItemWithTitle:@"Show Captures Folder" action:@selector(showFolder) keyEquivalent:@""].target = self;
     [m addItem:NSMenuItem.separatorItem];
+    [m addItemWithTitle:@"Settings…" action:@selector(showSettings) keyEquivalent:@","].target = self;
+    [m addItem:NSMenuItem.separatorItem];
     [m addItemWithTitle:@"Quit MyScreen" action:@selector(terminate:) keyEquivalent:@"q"];
     self.status.menu = m;
 }
+
+- (void)showSettings { MSShowSettings(); }
 
 - (void)showFolder { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:MSCaptureFolder()]]; }
 
@@ -223,14 +224,29 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
     if ([p runModal] == NSModalResponseOK) MSOpenRecordingEditor([MSRecording loadMovie:p.URL]);
 }
 
-// ---- Hotkey: ⇧⌘6 opens the capture bar, or stops a recording. ----
+// ---- Hotkey (Settings › Capture shortcut): opens the capture bar, or stops a recording. ----
+
+static EventHotKeyRef g_hotkey;
 
 - (void)registerHotkey {
-    EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
-    InstallApplicationEventHandler(&on_hotkey, 1, &spec, NULL, NULL);
-    EventHotKeyRef ref;
+    static BOOL installed;
+    if (!installed) {
+        EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
+        InstallApplicationEventHandler(&on_hotkey, 1, &spec, NULL, NULL);
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(settingsChanged)
+                                                   name:MSSettingsChanged object:nil];
+        installed = YES;
+    }
+    if (g_hotkey) UnregisterEventHotKey(g_hotkey);
+    g_hotkey = NULL;
+    MSHotkey hk = MSPrefHotkey();
     EventHotKeyID hid = {'mscr', 1};
-    RegisterEventHotKey(kVK_ANSI_6, cmdKey | shiftKey, hid, GetApplicationEventTarget(), 0, &ref);
+    RegisterEventHotKey(hk.keyCode, hk.carbonModifiers, hid, GetApplicationEventTarget(), 0, &g_hotkey);
+}
+
+- (void)settingsChanged {
+    [self registerHotkey];
+    if (!self.recorder.recording) [self setStatusRecording:NO];
 }
 
 - (void)hotkey {
@@ -315,12 +331,30 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
             if (!t) { [self showBar]; return; }
             MSTakeScreenshot(t, ^(CGImageRef image, NSError *error) {
                 if (!image) { MSShowError(@"Couldn't take the screenshot", error); return; }
-                NSSound *snd = [NSSound soundNamed:@"Grab"] ?: [NSSound soundNamed:@"Tink"];
-                [snd play];
-                MSOpenImageEditor(image, t.scale);
+                if (MSPrefPlaySound()) [([NSSound soundNamed:@"Grab"] ?: [NSSound soundNamed:@"Tink"]) play];
+                [self deliverScreenshot:image scale:t.scale];
             });
         });
     });
+}
+
+- (void)deliverScreenshot:(CGImageRef)image scale:(double)scale {
+    MSAfterScreenshot after = MSPrefAfterScreenshot();
+    if (after == MSAfterOpenEditor) { MSOpenImageEditor(image, scale); return; }
+    NSData *png = MSStyledPNG(image, scale, [MSStyle savedDefault]);
+    if (after == MSAfterCopy) {
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        [pb setData:png forType:NSPasteboardTypePNG];
+        return;
+    }
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
+    NSString *name = [NSString stringWithFormat:@"Screenshot %@.png", [f stringFromDate:NSDate.date]];
+    NSError *err = nil;
+    if (![png writeToFile:[MSCaptureFolder() stringByAppendingPathComponent:name] options:NSDataWritingAtomic error:&err]) {
+        MSShowError(@"Couldn't save the screenshot", err);
+    }
 }
 
 - (void)record {
@@ -335,11 +369,13 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
 // ---- Countdown ----
 
 - (void)countdownOn:(MSTarget *)t then:(void (^)(void))go {
+    NSInteger secs = MSPrefCountdown();
+    if (secs <= 0) { go(); return; }
     NSScreen *screen = mouse_screen();
     for (NSScreen *s in NSScreen.screens) {
         if (NSPointInRect(NSMakePoint(NSMidX(t.globalRect), NSMidY(t.globalRect)), s.frame)) screen = s;
     }
-    NSTextField *num = [NSTextField labelWithString:@"3"];
+    NSTextField *num = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld", (long)secs]];
     num.font = [NSFont monospacedDigitSystemFontOfSize:64 weight:NSFontWeightSemibold];
     num.alignment = NSTextAlignmentCenter;
     NSView *holder = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 140, 140)];
@@ -351,10 +387,10 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
     NSRect f = screen.frame;
     [self.countdown setFrameOrigin:NSMakePoint(NSMidX(f) - 70, NSMidY(f) - 70)];
     [self.countdown orderFrontRegardless];
-    __block int n = 3;
+    __block NSInteger n = secs;
     [NSTimer scheduledTimerWithTimeInterval:0.75 repeats:YES block:^(NSTimer *timer) {
         n -= 1;
-        if (n > 0) { num.stringValue = [NSString stringWithFormat:@"%d", n]; return; }
+        if (n > 0) { num.stringValue = [NSString stringWithFormat:@"%ld", (long)n]; return; }
         [timer invalidate];
         [self.countdown orderOut:nil];
         self.countdown = nil;
@@ -407,7 +443,7 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
 
     self.clock = [NSTextField labelWithString:@"0:00"];
     self.clock.font = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium];
-    NSButton *stop = symbol_button(@"stop.fill", @"Stop", @"Stop recording (⇧⌘6)", self, @selector(stopRecording));
+    NSButton *stop = symbol_button(@"stop.fill", @"Stop", [NSString stringWithFormat:@"Stop recording (%@)", MSPrefHotkey().label], self, @selector(stopRecording));
 
     NSStackView *row = [NSStackView stackViewWithViews:@[dot, self.clock, stop]];
     row.spacing = 10;
