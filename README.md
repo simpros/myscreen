@@ -24,11 +24,13 @@ Press **⇧⌘6** anywhere to open the capture bar, or to stop a recording. In S
 
 Run it again after pulling changes. `./scripts/bundle.sh` only builds `build/MyScreen.app`.
 
-The first capture asks for **Screen & System Audio Recording** permission. The app is signed ad hoc by default, so macOS asks again after each rebuild. To stop that, sign with a stable identity:
+The first capture asks for **Screen & System Audio Recording** permission. To keep that permission across rebuilds, run this once (no admin rights or Apple account needed):
 
 ```sh
-MYSCREEN_SIGN_ID="Apple Development: you@example.com" ./scripts/bundle.sh
+./scripts/setup-signing.sh   # self-signed identity in its own keychain; builds then sign with it
 ```
+
+To use a real certificate instead, set `MYSCREEN_SIGN_ID="Apple Development: …"`.
 
 ## Develop
 

@@ -40,5 +40,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign "${MYSCREEN_SIGN_ID:--}" --identifier app.myscreen "$APP"
+# A stable identity keeps the Screen Recording permission across rebuilds (scripts/setup-signing.sh).
+KC="$HOME/Library/Keychains/myscreen-signing.keychain-db"
+if [ -n "${MYSCREEN_SIGN_ID:-}" ]; then
+    codesign --force --sign "$MYSCREEN_SIGN_ID" --identifier app.myscreen "$APP"
+elif [ -f "$KC" ]; then
+    security unlock-keychain -p myscreen "$KC"
+    codesign --force --sign "MyScreen Local Signing" --keychain "$KC" --identifier app.myscreen "$APP"
+else
+    echo "note: signing ad hoc; macOS will ask for Screen Recording again after every build."
+    echo "      Run ./scripts/setup-signing.sh once to fix that."
+    codesign --force --sign - --identifier app.myscreen "$APP"
+fi
 echo "built $APP"
