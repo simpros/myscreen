@@ -109,14 +109,17 @@ static NSScreen *mouse_screen(void) {
 @property (strong) NSTimer *clockTimer;
 @property (strong) MSRecorder *recorder;
 @property (strong) MSPanel *countdown;
-- (void)hotkey;
+- (void)hotkey:(MSAction)action;
 @end
 
 static MSApp *g_app;
 
 static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) {
-    (void)next; (void)event; (void)data;
-    dispatch_async(dispatch_get_main_queue(), ^{ [g_app hotkey]; });
+    (void)next; (void)data;
+    EventHotKeyID hid;
+    if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof hid, NULL, &hid) != noErr) return noErr;
+    MSAction action = (MSAction)hid.id;
+    dispatch_async(dispatch_get_main_queue(), ^{ [g_app hotkey:action]; });
     return noErr;
 }
 
@@ -198,9 +201,10 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
     b.image = [NSImage imageWithSystemSymbolName:@"record.circle" accessibilityDescription:@"MyScreen"];
     b.contentTintColor = nil;
     NSMenu *m = [NSMenu new];
-    MSHotkey hk = MSPrefHotkey();
-    NSMenuItem *cap = [m addItemWithTitle:@"New Capture" action:@selector(showBar) keyEquivalent:hk.key];
-    cap.keyEquivalentModifierMask = hk.flags;
+    NSEventModifierFlags flags;
+    NSString *key = MSShortcutMenuKey(MSShortcutFor(MSActionCaptureBar), &flags);
+    NSMenuItem *cap = [m addItemWithTitle:@"New Capture" action:@selector(showBar) keyEquivalent:key];
+    cap.keyEquivalentModifierMask = flags;
     cap.target = self;
     [m addItemWithTitle:@"Open Recording…" action:@selector(openRecording:) keyEquivalent:@""].target = self;
     [m addItemWithTitle:@"Show Captures Folder" action:@selector(showFolder) keyEquivalent:@""].target = self;
@@ -224,9 +228,16 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef event, void *data) 
     if ([p runModal] == NSModalResponseOK) MSOpenRecordingEditor([MSRecording loadMovie:p.URL]);
 }
 
-// ---- Hotkey (Settings › Capture shortcut): opens the capture bar, or stops a recording. ----
+// ---- Global shortcuts (Settings › Keyboard Shortcuts) ----
 
-static EventHotKeyRef g_hotkey;
+static EventHotKeyRef g_hotkeys[MS_ACTION_COUNT + 1];
+
+- (void)unregisterHotkeys {
+    for (int i = 0; i <= MS_ACTION_COUNT; i++) {
+        if (g_hotkeys[i]) UnregisterEventHotKey(g_hotkeys[i]);
+        g_hotkeys[i] = NULL;
+    }
+}
 
 - (void)registerHotkey {
     static BOOL installed;
@@ -235,13 +246,22 @@ static EventHotKeyRef g_hotkey;
         InstallApplicationEventHandler(&on_hotkey, 1, &spec, NULL, NULL);
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(settingsChanged)
                                                    name:MSSettingsChanged object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(shortcutRecording:)
+                                                   name:MSShortcutRecording object:nil];
         installed = YES;
     }
-    if (g_hotkey) UnregisterEventHotKey(g_hotkey);
-    g_hotkey = NULL;
-    MSHotkey hk = MSPrefHotkey();
-    EventHotKeyID hid = {'mscr', 1};
-    RegisterEventHotKey(hk.keyCode, hk.carbonModifiers, hid, GetApplicationEventTarget(), 0, &g_hotkey);
+    [self unregisterHotkeys];
+    for (MSAction a = 1; a <= MS_ACTION_COUNT; a++) {
+        MSShortcut s = MSShortcutFor(a);
+        if (!MSShortcutIsSet(s)) continue;
+        EventHotKeyID hid = {'mscr', (UInt32)a};
+        RegisterEventHotKey(s.keyCode, s.modifiers, hid, GetApplicationEventTarget(), 0, &g_hotkeys[a]);
+    }
+}
+
+- (void)shortcutRecording:(NSNotification *)n {
+    // While a shortcut field listens, the old combination must reach it instead of firing.
+    if ([n.object boolValue]) [self unregisterHotkeys]; else [self registerHotkey];
 }
 
 - (void)settingsChanged {
@@ -249,9 +269,19 @@ static EventHotKeyRef g_hotkey;
     if (!self.recorder.recording) [self setStatusRecording:NO];
 }
 
-- (void)hotkey {
-    if (self.recorder.recording) { [self stopRecording]; return; }
-    if (self.bar.visible) [self hideBar]; else [self showBar];
+- (void)hotkey:(MSAction)action {
+    if (self.recorder.recording) {
+        if (action == MSActionCaptureBar || action >= MSActionRecordArea) [self stopRecording];
+        return;
+    }
+    switch (action) {
+        case MSActionCaptureBar: if (self.bar.visible) [self hideBar]; else [self showBar]; break;
+        case MSActionShotArea: [self screenshotOf:MSTargetArea]; break;
+        case MSActionShotWindow: [self screenshotOf:MSTargetWindow]; break;
+        case MSActionShotScreen: [self screenshotOf:MSTargetDisplay]; break;
+        case MSActionRecordArea: [self recordOf:MSTargetArea]; break;
+        case MSActionRecordScreen: [self recordOf:MSTargetDisplay]; break;
+    }
 }
 
 // ---- The capture bar ----
@@ -322,8 +352,9 @@ static EventHotKeyRef g_hotkey;
     return (MSTargetKind)self.mode.selectedSegment;
 }
 
-- (void)screenshot {
-    MSTargetKind kind = [self kind];
+- (void)screenshot { [self screenshotOf:[self kind]]; }
+
+- (void)screenshotOf:(MSTargetKind)kind {
     [self.bar orderOut:nil];
     // Let the bar's fade finish before the capture.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -357,8 +388,9 @@ static EventHotKeyRef g_hotkey;
     }
 }
 
-- (void)record {
-    MSTargetKind kind = [self kind];
+- (void)record { [self recordOf:[self kind]]; }
+
+- (void)recordOf:(MSTargetKind)kind {
     [self.bar orderOut:nil];
     MSPickTarget(kind, ^(MSTarget *t) {
         if (!t) { [self showBar]; return; }
@@ -443,7 +475,7 @@ static EventHotKeyRef g_hotkey;
 
     self.clock = [NSTextField labelWithString:@"0:00"];
     self.clock.font = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium];
-    NSButton *stop = symbol_button(@"stop.fill", @"Stop", [NSString stringWithFormat:@"Stop recording (%@)", MSPrefHotkey().label], self, @selector(stopRecording));
+    NSButton *stop = symbol_button(@"stop.fill", @"Stop", [NSString stringWithFormat:@"Stop recording (%@)", MSShortcutLabel(MSShortcutFor(MSActionCaptureBar))], self, @selector(stopRecording));
 
     NSStackView *row = [NSStackView stackViewWithViews:@[dot, self.clock, stop]];
     row.spacing = 10;

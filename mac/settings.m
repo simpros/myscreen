@@ -1,6 +1,5 @@
-// Preferences and the Settings window.
+// Preferences and the Settings window (System Settings style: sidebar + grouped forms).
 #import "ms.h"
-#import <Carbon/Carbon.h>
 #import <ServiceManagement/ServiceManagement.h>
 
 NSNotificationName const MSSettingsChanged = @"MSSettingsChanged";
@@ -8,42 +7,19 @@ NSNotificationName const MSSettingsChanged = @"MSSettingsChanged";
 static NSString *const kAfter = @"afterScreenshot";
 static NSString *const kCountdown = @"countdown";
 static NSString *const kSound = @"playSound";
-static NSString *const kHotkey = @"hotkey";
 static NSString *const kFolder = @"captureFolder";
 
-static void register_defaults(void) {
+static NSUserDefaults *prefs(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        [NSUserDefaults.standardUserDefaults registerDefaults:@{
-            kAfter: @(MSAfterOpenEditor), kCountdown: @3, kSound: @YES, kHotkey: @0}];
+        [NSUserDefaults.standardUserDefaults registerDefaults:@{kAfter: @(MSAfterOpenEditor), kCountdown: @3, kSound: @YES}];
     });
-}
-
-static NSUserDefaults *prefs(void) {
-    register_defaults();
     return NSUserDefaults.standardUserDefaults;
 }
 
 MSAfterScreenshot MSPrefAfterScreenshot(void) { return (MSAfterScreenshot)[prefs() integerForKey:kAfter]; }
 NSInteger MSPrefCountdown(void) { return [prefs() integerForKey:kCountdown]; }
 BOOL MSPrefPlaySound(void) { return [prefs() boolForKey:kSound]; }
-
-static const MSHotkey kHotkeys[] = {
-    {kVK_ANSI_6, cmdKey | shiftKey, @"6", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"⇧⌘6"},
-    {kVK_ANSI_7, cmdKey | shiftKey, @"7", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"⇧⌘7"},
-    {kVK_ANSI_8, cmdKey | shiftKey, @"8", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"⇧⌘8"},
-    {kVK_ANSI_R, cmdKey | shiftKey | optionKey, @"r",
-     NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption, @"⌥⇧⌘R"},
-    {kVK_ANSI_S, cmdKey | controlKey | shiftKey, @"s",
-     NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagControl, @"⌃⇧⌘S"},
-};
-static const NSInteger kHotkeyCount = sizeof kHotkeys / sizeof kHotkeys[0];
-
-MSHotkey MSPrefHotkey(void) {
-    NSInteger i = [prefs() integerForKey:kHotkey];
-    if (i < 0 || i >= kHotkeyCount) i = 0;
-    return kHotkeys[i];
-}
 
 NSString *MSCaptureFolder(void) {
     NSString *dir = [prefs() stringForKey:kFolder];
@@ -55,29 +31,163 @@ NSString *MSCaptureFolder(void) {
     return dir;
 }
 
-// ---- The window ----
+// ---- Panes ----
 
-@interface MSSettings : NSWindowController <NSWindowDelegate>
+typedef struct { __unsafe_unretained NSString *title; __unsafe_unretained NSString *symbol; __unsafe_unretained NSString *build; } MSPane;
+
+@interface MSSettings : NSWindowController <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@property (strong) NSTableView *sidebar;
+@property (strong) NSViewController *content;
 @property (strong) NSPathControl *folder;
 @property (strong) NSSwitch *login;
 @end
 
 static MSSettings *g_settings;
 
-@implementation MSSettings
-
-- (NSTextField *)label:(NSString *)s {
-    NSTextField *l = [NSTextField labelWithString:s];
-    l.alignment = NSTextAlignmentRight;
-    return l;
+static NSArray<NSColor *> *pane_colors(void) {
+    return @[NSColor.systemGrayColor, NSColor.systemBlueColor, NSColor.systemPurpleColor, NSColor.systemRedColor,
+             NSColor.systemGrayColor];
 }
 
-- (NSTextField *)note:(NSString *)s {
-    NSTextField *l = [NSTextField wrappingLabelWithString:s];
-    l.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    l.textColor = NSColor.secondaryLabelColor;
-    [l.widthAnchor constraintLessThanOrEqualToConstant:300].active = YES;
-    return l;
+static const MSPane kPanes[] = {
+    {@"General", @"gearshape.fill", @"generalPane"},
+    {@"Keyboard Shortcuts", @"keyboard.fill", @"shortcutsPane"},
+    {@"Screenshots", @"camera.viewfinder", @"screenshotsPane"},
+    {@"Recording", @"record.circle", @"recordingPane"},
+    {@"About", @"info.circle.fill", @"aboutPane"},
+};
+static const NSInteger kPaneCount = sizeof kPanes / sizeof kPanes[0];
+
+@implementation MSSettings
+
+- (instancetype)init {
+    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 720, 540)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                  NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
+          backing:NSBackingStoreBuffered defer:NO];
+    w.minSize = NSMakeSize(640, 420);
+    w.releasedWhenClosed = NO;
+    w.tabbingMode = NSWindowTabbingModeDisallowed;
+    w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleAutomatic;
+    if ((self = [super initWithWindow:w])) {
+        w.delegate = self;
+        [self build];
+    }
+    return self;
+}
+
+- (void)build {
+    // Sidebar: a source list with colored icons.
+    self.sidebar = [NSTableView new];
+    self.sidebar.style = NSTableViewStyleSourceList;
+    self.sidebar.headerView = nil;
+    self.sidebar.rowHeight = 30;
+    self.sidebar.intercellSpacing = NSMakeSize(0, 2);
+    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"pane"];
+    [self.sidebar addTableColumn:col];
+    self.sidebar.dataSource = self;
+    self.sidebar.delegate = self;
+    NSScrollView *sideScroll = [NSScrollView new];
+    sideScroll.documentView = self.sidebar;
+    sideScroll.drawsBackground = NO;
+    sideScroll.hasVerticalScroller = YES;
+    sideScroll.autohidesScrollers = YES;
+    NSViewController *sideVC = [NSViewController new];
+    sideVC.view = sideScroll;
+
+    self.content = [NSViewController new];
+    self.content.view = [NSView new];
+
+    NSSplitViewController *split = [NSSplitViewController new];
+    NSSplitViewItem *side = [NSSplitViewItem sidebarWithViewController:sideVC];
+    side.minimumThickness = 200;
+    side.maximumThickness = 260;
+    side.canCollapse = NO;
+    side.allowsFullHeightLayout = YES;
+    [split addSplitViewItem:side];
+    NSSplitViewItem *main = [NSSplitViewItem splitViewItemWithViewController:self.content];
+    main.minimumThickness = 420;
+    [split addSplitViewItem:main];
+    self.window.contentViewController = split;
+    [self.window setContentSize:NSMakeSize(720, 540)];
+
+    NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"settings"];
+    tb.displayMode = NSToolbarDisplayModeIconOnly;
+    self.window.toolbar = tb;
+    self.window.toolbarStyle = NSWindowToolbarStyleUnified;
+
+    [self.sidebar reloadData];
+    [self.sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    [self show:0];
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)t { (void)t; return kPaneCount; }
+
+- (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)row {
+    (void)c;
+    NSTableCellView *cell = [t makeViewWithIdentifier:@"cell" owner:self];
+    if (!cell) {
+        cell = [NSTableCellView new];
+        cell.identifier = @"cell";
+        NSImageView *iv = [NSImageView new];
+        NSTextField *tf = [NSTextField labelWithString:@""];
+        tf.font = [NSFont systemFontOfSize:13];
+        tf.lineBreakMode = NSLineBreakByTruncatingTail;
+        iv.translatesAutoresizingMaskIntoConstraints = NO;
+        tf.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell addSubview:iv];
+        [cell addSubview:tf];
+        cell.imageView = iv;
+        cell.textField = tf;
+        [NSLayoutConstraint activateConstraints:@[
+            [iv.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:4],
+            [iv.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [iv.widthAnchor constraintEqualToConstant:22],
+            [iv.heightAnchor constraintEqualToConstant:22],
+            [tf.leadingAnchor constraintEqualToAnchor:iv.trailingAnchor constant:8],
+            [tf.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-4],
+            [tf.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+        ]];
+    }
+    cell.imageView.image = MSSettingsIcon(kPanes[row].symbol, pane_colors()[row], 22);
+    cell.textField.stringValue = kPanes[row].title;
+    return cell;
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)n {
+    (void)n;
+    NSInteger row = self.sidebar.selectedRow;
+    if (row >= 0) [self show:row];
+}
+
+- (void)show:(NSInteger)row {
+    self.window.title = kPanes[row].title;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    NSView *page = [self performSelector:NSSelectorFromString(kPanes[row].build)];
+#pragma clang diagnostic pop
+    // Swap the page inside the split item's fixed view; replacing the controller's view wouldn't show.
+    NSView *host = self.content.view;
+    for (NSView *old in host.subviews.copy) [old removeFromSuperview];
+    page.translatesAutoresizingMaskIntoConstraints = NO;
+    [host addSubview:page];
+    [NSLayoutConstraint activateConstraints:@[
+        [page.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
+        [page.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
+        [page.topAnchor constraintEqualToAnchor:host.topAnchor],
+        [page.bottomAnchor constraintEqualToAnchor:host.bottomAnchor],
+    ]];
+}
+
+// ---- Pane builders ----
+
+- (NSSwitch *)switchOn:(BOOL)on action:(SEL)action {
+    NSSwitch *s = [NSSwitch new];
+    s.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    s.target = self;
+    s.action = action;
+    s.controlSize = NSControlSizeSmall;
+    return s;
 }
 
 - (NSPopUpButton *)popup:(NSArray<NSString *> *)titles selected:(NSInteger)i action:(SEL)action {
@@ -86,137 +196,116 @@ static MSSettings *g_settings;
     [p selectItemAtIndex:i];
     p.target = self;
     p.action = action;
+    p.controlSize = NSControlSizeSmall;
     return p;
 }
 
-- (NSGridView *)grid:(NSArray<NSArray<NSView *> *> *)rows {
-    NSGridView *g = [NSGridView gridViewWithViews:rows];
-    g.rowSpacing = 12;
-    g.columnSpacing = 10;
-    g.rowAlignment = NSGridRowAlignmentFirstBaseline;
-    [g columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
-    return g;
-}
-
-- (NSViewController *)page:(NSString *)title symbol:(NSString *)symbol grid:(NSGridView *)grid {
-    NSView *root = [NSView new];
-    grid.translatesAutoresizingMaskIntoConstraints = NO;
-    [root addSubview:grid];
-    [NSLayoutConstraint activateConstraints:@[
-        [grid.topAnchor constraintEqualToAnchor:root.topAnchor constant:24],
-        [grid.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-24],
-        [grid.leadingAnchor constraintGreaterThanOrEqualToAnchor:root.leadingAnchor constant:40],
-        [grid.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
-        [root.widthAnchor constraintGreaterThanOrEqualToConstant:520],
-    ]];
-    NSViewController *vc = [NSViewController new];
-    vc.view = root;
-    vc.title = title;
-    vc.representedObject = symbol;
-    return vc;
-}
-
-- (NSViewController *)generalPage {
-    self.login = [NSSwitch new];
-    self.login.target = self;
-    self.login.action = @selector(toggleLogin:);
+- (NSView *)generalPane {
+    self.login = [self switchOn:NO action:@selector(toggleLogin:)];
     [self syncLogin];
-
-    NSMutableArray *labels = [NSMutableArray array];
-    for (NSInteger i = 0; i < kHotkeyCount; i++) [labels addObject:kHotkeys[i].label];
-    NSPopUpButton *hotkey = [self popup:labels selected:[prefs() integerForKey:kHotkey] action:@selector(setHotkey:)];
-
-    NSInteger cd = MSPrefCountdown();
-    NSPopUpButton *countdown = [self popup:@[@"Off", @"3 seconds", @"5 seconds"]
-                                  selected:cd >= 5 ? 2 : (cd >= 3 ? 1 : 0) action:@selector(setCountdown:)];
-
-    NSButton *sound = [NSButton checkboxWithTitle:@"Play a sound when capturing" target:self action:@selector(setSound:)];
-    sound.state = MSPrefPlaySound() ? NSControlStateValueOn : NSControlStateValueOff;
-
-    NSGridView *g = [self grid:@[
-        @[[self label:@"Launch at login:"], self.login],
-        @[[self label:@"Capture shortcut:"], hotkey],
-        @[NSGridCell.emptyContentView, [self note:@"Opens the capture bar, or stops a running recording."]],
-        @[[self label:@"Recording countdown:"], countdown],
-        @[NSGridCell.emptyContentView, sound],
-    ]];
-    return [self page:@"General" symbol:@"gearshape" grid:g];
-}
-
-- (NSViewController *)capturesPage {
-    NSPopUpButton *after = [self popup:@[@"Open in the editor", @"Copy to the clipboard", @"Save to the captures folder"]
-                              selected:MSPrefAfterScreenshot() action:@selector(setAfter:)];
     self.folder = [NSPathControl new];
     self.folder.pathStyle = NSPathStyleStandard;
     self.folder.URL = [NSURL fileURLWithPath:MSCaptureFolder()];
     self.folder.editable = NO;
-    [self.folder.widthAnchor constraintEqualToConstant:260].active = YES;
+    self.folder.controlSize = NSControlSizeSmall;
+    [self.folder.widthAnchor constraintLessThanOrEqualToConstant:220].active = YES;
     NSButton *choose = [NSButton buttonWithTitle:@"Choose…" target:self action:@selector(chooseFolder:)];
+    choose.controlSize = NSControlSizeSmall;
     NSButton *reveal = [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(revealFolder:)];
-    NSStackView *buttons = [NSStackView stackViewWithViews:@[choose, reveal]];
-    NSButton *reset = [NSButton buttonWithTitle:@"Reset to Standard Look" target:self action:@selector(resetStyle:)];
+    reveal.controlSize = NSControlSizeSmall;
 
-    NSGridView *g = [self grid:@[
-        @[[self label:@"After a screenshot:"], after],
-        @[NSGridCell.emptyContentView, [self note:@"Copy and save use your default look."]],
-        @[[self label:@"Captures folder:"], self.folder],
-        @[NSGridCell.emptyContentView, buttons],
-        @[[self label:@"Default look:"], reset],
-        @[NSGridCell.emptyContentView, [self note:@"To change it, adjust a capture in the editor and click Save as Default."]],
-    ]];
-    return [self page:@"Captures" symbol:@"photo.on.rectangle" grid:g];
+    return MSFormPage(@[
+        MSFormSection(nil, nil, @[
+            MSFormRow(@"Open at login", @"Keep MyScreen in the menu bar after you log in.", self.login),
+            MSFormRow(@"Capture sound", nil, [self switchOn:MSPrefPlaySound() action:@selector(setSound:)]),
+        ]),
+        MSFormSection(@"Captures folder", @"Recordings, and screenshots you save directly, go here.", @[
+            MSFormRow(@"Location", nil, self.folder),
+            MSFormFullRow([NSStackView stackViewWithViews:@[choose, reveal]]),
+        ]),
+    ], 24);
 }
 
-- (instancetype)init {
-    NSTabViewController *tabs = [NSTabViewController new];
-    tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
-    NSWindow *w = [NSWindow windowWithContentViewController:tabs];
-    w.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
-    w.releasedWhenClosed = NO;
-    w.toolbarStyle = NSWindowToolbarStylePreference;
-    if ((self = [super initWithWindow:w])) {
-        w.delegate = self;
-        for (NSViewController *vc in @[[self generalPage], [self capturesPage]]) {
-            NSTabViewItem *it = [NSTabViewItem tabViewItemWithViewController:vc];
-            it.label = vc.title;
-            it.image = [NSImage imageWithSystemSymbolName:vc.representedObject accessibilityDescription:vc.title];
-            [tabs addTabViewItem:it];
-        }
-        w.title = @"General";
+- (NSView *)shortcutsPane {
+    NSMutableArray *capture = [NSMutableArray array];
+    NSMutableArray *shots = [NSMutableArray array];
+    NSMutableArray *recs = [NSMutableArray array];
+    for (MSAction a = 1; a <= MS_ACTION_COUNT; a++) {
+        MSShortcutField *f = [MSShortcutField new];
+        f.shortcutAction = a;
+        NSView *row = MSFormRow(MSActionTitle(a), nil, f);
+        if (a == MSActionCaptureBar) [capture addObject:row];
+        else if (a <= MSActionShotScreen) [shots addObject:row];
+        else [recs addObject:row];
     }
-    return self;
+    return MSFormPage(@[
+        MSFormSection(@"Capture", @"Click a shortcut, then press the new key combination. Delete clears it.", capture),
+        MSFormSection(@"Screenshots", @"Skip the capture bar and go straight to a screenshot.", shots),
+        MSFormSection(@"Recording", @"While recording, any of these stops the recording.", recs),
+    ], 24);
+}
+
+- (NSView *)screenshotsPane {
+    NSPopUpButton *after = [self popup:@[@"Open in Editor", @"Copy to Clipboard", @"Save to Folder"]
+                              selected:MSPrefAfterScreenshot() action:@selector(setAfter:)];
+    NSButton *reset = [NSButton buttonWithTitle:@"Reset" target:self action:@selector(resetStyle:)];
+    reset.controlSize = NSControlSizeSmall;
+    return MSFormPage(@[
+        MSFormSection(nil, nil, @[
+            MSFormRow(@"After taking a screenshot", @"Copy and Save use your default look.", after),
+        ]),
+        MSFormSection(@"Default look", @"Style a capture in the editor, then click Save as Default to start new captures that way.", @[
+            MSFormRow(@"Reset to the plain capture", @"No background, padding or shadow.", reset),
+        ]),
+    ], 24);
+}
+
+- (NSView *)recordingPane {
+    NSInteger cd = MSPrefCountdown();
+    NSPopUpButton *countdown = [self popup:@[@"Off", @"3 seconds", @"5 seconds"]
+                                  selected:cd >= 5 ? 2 : (cd >= 3 ? 1 : 0) action:@selector(setCountdown:)];
+    return MSFormPage(@[
+        MSFormSection(nil, nil, @[
+            MSFormRow(@"Countdown", @"Time to get ready before recording starts.", countdown),
+        ]),
+    ], 24);
+}
+
+- (NSView *)aboutPane {
+    NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage ?: MSSettingsIcon(@"record.circle", NSColor.systemRedColor, 64)];
+    [icon.widthAnchor constraintEqualToConstant:64].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:64].active = YES;
+    NSString *v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"dev";
+    NSTextField *name = [NSTextField labelWithString:@"MyScreen"];
+    name.font = [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];
+    NSTextField *ver = [NSTextField labelWithString:[NSString stringWithFormat:@"Version %@", v]];
+    ver.textColor = NSColor.secondaryLabelColor;
+    NSStackView *head = [NSStackView stackViewWithViews:@[icon, name, ver]];
+    head.orientation = NSUserInterfaceLayoutOrientationVertical;
+    head.spacing = 6;
+    return MSFormPage(@[MSFormSection(nil, nil, @[MSFormFullRow(head)])], 24);
 }
 
 // ---- Actions ----
 
 - (void)syncLogin {
-    if (@available(macOS 13.0, *)) {
-        self.login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn
-                                                                                           : NSControlStateValueOff;
-    }
+    self.login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn
+                                                                                       : NSControlStateValueOff;
 }
 
 - (void)toggleLogin:(NSSwitch *)s {
-    if (@available(macOS 13.0, *)) {
-        NSError *err = nil;
-        BOOL ok = s.state == NSControlStateValueOn ? [SMAppService.mainAppService registerAndReturnError:&err]
-                                                   : [SMAppService.mainAppService unregisterAndReturnError:&err];
-        if (!ok) MSShowError(@"Couldn't change Launch at Login", err);
-        [self syncLogin];
-    }
-}
-
-- (void)setHotkey:(NSPopUpButton *)p {
-    [prefs() setInteger:p.indexOfSelectedItem forKey:kHotkey];
-    [NSNotificationCenter.defaultCenter postNotificationName:MSSettingsChanged object:nil];
+    NSError *err = nil;
+    BOOL ok = s.state == NSControlStateValueOn ? [SMAppService.mainAppService registerAndReturnError:&err]
+                                               : [SMAppService.mainAppService unregisterAndReturnError:&err];
+    if (!ok) MSShowError(@"Couldn't change Open at Login", err);
+    [self syncLogin];
 }
 
 - (void)setCountdown:(NSPopUpButton *)p {
     static const NSInteger secs[] = {0, 3, 5};
     [prefs() setInteger:secs[MAX(0, MIN(2, p.indexOfSelectedItem))] forKey:kCountdown];
 }
-
-- (void)setSound:(NSButton *)b { [prefs() setBool:b.state == NSControlStateValueOn forKey:kSound]; }
+- (void)setSound:(NSSwitch *)s { [prefs() setBool:s.state == NSControlStateValueOn forKey:kSound]; }
 - (void)setAfter:(NSPopUpButton *)p { [prefs() setInteger:p.indexOfSelectedItem forKey:kAfter]; }
 
 - (void)chooseFolder:(id)sender {
@@ -239,13 +328,15 @@ static MSSettings *g_settings;
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:MSCaptureFolder()]];
 }
 
-- (void)resetStyle:(id)sender {
-    (void)sender;
+- (void)resetStyle:(NSButton *)b {
     [MSStyle resetDefault];
+    b.title = @"Done";
+    b.enabled = NO;
 }
 
 - (void)windowWillClose:(NSNotification *)n {
     (void)n;
+    [self.window makeFirstResponder:nil];  // stop any shortcut recording
     dispatch_async(dispatch_get_main_queue(), ^{
         g_settings = nil;
         MSEditorsChanged();

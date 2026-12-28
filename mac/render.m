@@ -17,14 +17,14 @@ __attribute__((weak)) int32_t ms_layout(double sw, double sh, double p, double a
 @implementation MSStyle
 - (instancetype)init {
     if ((self = [super init])) {
-        _background = 0; _padding = 0.08; _radius = 0.025; _shadow = 0.6; _aspect = 0;
+        _backgroundEnabled = NO; _background = 0; _padding = 0.08; _radius = 0.025; _shadow = 0.6; _aspect = 0;
         _autoZoom = YES; _zoom = 1.8; _smoothCursor = YES; _showCursor = YES; _cursorScale = 1.4; _ripple = YES;
     }
     return self;
 }
 - (id)copyWithZone:(NSZone *)zone {
     MSStyle *s = [[MSStyle allocWithZone:zone] init];
-    s.background = _background; s.padding = _padding; s.radius = _radius; s.shadow = _shadow; s.aspect = _aspect;
+    s.backgroundEnabled = _backgroundEnabled; s.background = _background; s.padding = _padding; s.radius = _radius; s.shadow = _shadow; s.aspect = _aspect;
     s.autoZoom = _autoZoom; s.zoom = _zoom; s.smoothCursor = _smoothCursor; s.showCursor = _showCursor;
     s.cursorScale = _cursorScale; s.ripple = _ripple;
     return s;
@@ -32,7 +32,7 @@ __attribute__((weak)) int32_t ms_layout(double sw, double sh, double p, double a
 
 static NSString *const kStyleKey = @"defaultStyle";
 static NSArray<NSString *> *style_keys(void) {
-    return @[@"background", @"padding", @"radius", @"shadow", @"aspect", @"autoZoom", @"zoom",
+    return @[@"backgroundEnabled", @"background", @"padding", @"radius", @"shadow", @"aspect", @"autoZoom", @"zoom",
              @"smoothCursor", @"showCursor", @"cursorScale", @"ripple"];
 }
 
@@ -120,7 +120,9 @@ CIContext *MSSharedContext(void) {
 MSLayout MSComputeLayout(CGSize src, MSStyle *style, double out_w) {
     double o[6] = {0};
     MSLayout l;
-    if (ms_layout(src.width, src.height, style.padding, style.aspect, out_w, o, 6) != 0) {
+    double padding = style.backgroundEnabled ? style.padding : 0;
+    double aspect = style.backgroundEnabled ? style.aspect : 0;
+    if (ms_layout(src.width, src.height, padding, aspect, out_w, o, 6) != 0) {
         // Only reached when the Blood core isn't linked (tests); fill the canvas.
         l = (MSLayout){out_w, round(out_w * src.height / src.width), 0, 0, out_w, round(out_w * src.height / src.width)};
         return l;
@@ -229,6 +231,8 @@ CIImage *MSRender(CIImage *src, MSStyle *style, MSLayout L, const double *frame,
     }
 no_cursor:
     body = [body imageByCroppingToRect:content];
+
+    if (!style.backgroundEnabled) return [body imageByCroppingToRect:canvas];
 
     double radius = style.radius * fmin(content.size.width, content.size.height);
     if (radius > 0.5) {

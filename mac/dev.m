@@ -87,6 +87,62 @@ int32_t ms_dev_selftest(const uint8_t *dir_bytes, size_t len) {
         CGImageRelease(still);
         if (![png writeToFile:[dir stringByAppendingPathComponent:@"still.png"] atomically:YES]) return 1;
 
+        // 1b. Every annotation effect, on a styled background.
+        {
+            CGImageRef shot = synthetic_frame(1440, 900, 1.0);
+            MSStyle *fancy = [MSStyle new];
+            fancy.backgroundEnabled = YES;
+            NSArray *anns = @[
+                [MSAnnotation annotation:MSAnnotateSpotlight rect:CGRectMake(0.23, 0.08, 0.38, 0.30)],
+                [MSAnnotation annotation:MSAnnotateGlass rect:CGRectMake(0.26, 0.42, 0.22, 0.22)],
+                [MSAnnotation annotation:MSAnnotateFrost rect:CGRectMake(0.63, 0.40, 0.30, 0.25)],
+                [MSAnnotation annotation:MSAnnotateHighlight rect:CGRectMake(0.42, 0.80, 0.12, 0.04)],
+            ];
+            CIImage *a = MSApplyAnnotations([CIImage imageWithCGImage:shot], anns, 1.0);
+            MSLayout AL = MSComputeLayout(CGSizeMake(1440, 900), fancy, 1440 * 1.16);
+            CIImage *ao = MSRender(a, fancy, AL, NULL, 1.0);
+            CGColorSpaceRef acs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            NSData *apng = [MSSharedContext() PNGRepresentationOfImage:ao format:kCIFormatRGBA8 colorSpace:acs options:@{}];
+            CGColorSpaceRelease(acs);
+            [apng writeToFile:[dir stringByAppendingPathComponent:@"annotated.png"] atomically:YES];
+
+            // The real windows, drawn to PNGs (they flash on screen briefly).
+            [NSApplication sharedApplication];
+            NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
+            MSShowSettings();
+            MSOpenImageEditor(shot, 1.0);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+            int n = 0;
+            if (getenv("MS_DUMP")) {
+                for (NSWindow *w in NSApp.windows) {
+                    if (!w.visible) continue;
+                    printf("== %s\n", w.title.UTF8String);
+                    __block void (^dump)(NSView *, int);
+                    dump = ^(NSView *v, int d) {
+                        if (d > 14) return;
+                        NSRect f = v.frame;
+                        NSString *extra = [v isKindOfClass:NSTextField.class] ? ((NSTextField *)v).stringValue : @"";
+                        printf("%*s%s %.0f,%.0f %.0fx%.0f%s %s\n", d * 2, "", NSStringFromClass(v.class).UTF8String,
+                               f.origin.x, f.origin.y, f.size.width, f.size.height, v.hidden ? " HIDDEN" : "", extra.UTF8String);
+                        for (NSView *c in v.subviews) dump(c, d + 1);
+                    };
+                    dump(w.contentView, 0);
+                }
+            }
+            for (NSWindow *w in NSApp.windows) {
+                if (!w.visible || !w.contentView) continue;
+                NSView *v = w.contentView.superview ?: w.contentView;
+                NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
+                [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+                NSString *name = [NSString stringWithFormat:@"window-%d-%@.png", n++,
+                                  [w.title stringByReplacingOccurrencesOfString:@" " withString:@"_"]];
+                [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                    writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
+                [w close];
+            }
+            CGImageRelease(shot);
+        }
+
         // 2. A movie with a cursor track through the recording path.
         NSURL *movie = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"source.mov"]];
         if (!write_movie(movie, 1440, 900, 8.0)) return 2;

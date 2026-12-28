@@ -23,6 +23,7 @@ int32_t ms_layout(double src_w, double src_h, double padding, double aspect, dou
 
 // ---- Style: everything the inspector edits. ----
 @interface MSStyle : NSObject <NSCopying>
+@property BOOL backgroundEnabled; // off: the plain capture, no padding/gradient/shadow/corners
 @property NSInteger background;   // index into MSBackgrounds
 @property double padding;         // 0..0.25 of the canvas's short side
 @property double radius;          // corner radius as a share of the content's short side
@@ -99,11 +100,53 @@ typedef NS_ENUM(NSInteger, MSAfterScreenshot) { MSAfterOpenEditor, MSAfterCopy, 
 MSAfterScreenshot MSPrefAfterScreenshot(void);
 NSInteger MSPrefCountdown(void);  // seconds, 0 = off
 BOOL MSPrefPlaySound(void);
-typedef struct { uint32_t keyCode; uint32_t carbonModifiers; NSString *key; NSEventModifierFlags flags; NSString *label; } MSHotkey;
-MSHotkey MSPrefHotkey(void);
 void MSShowSettings(void);
-/// Posted when a setting that the app shell reflects (hotkey) changes.
+/// Posted when a setting that the app shell reflects (shortcuts) changes.
 extern NSNotificationName const MSSettingsChanged;
+/// Posted with @YES while a shortcut field is recording (global hotkeys pause), @NO after.
+extern NSNotificationName const MSShortcutRecording;
+
+// ---- Shortcuts (shortcut.m). ----
+typedef NS_ENUM(NSInteger, MSAction) {
+    MSActionCaptureBar = 1,
+    MSActionShotArea,
+    MSActionShotWindow,
+    MSActionShotScreen,
+    MSActionRecordArea,
+    MSActionRecordScreen,
+};
+#define MS_ACTION_COUNT 6
+typedef struct { uint32_t keyCode; uint32_t modifiers; } MSShortcut;  // Carbon modifiers; keyCode UINT32_MAX = none
+static const MSShortcut MSShortcutNone = {UINT32_MAX, 0};
+static inline BOOL MSShortcutIsSet(MSShortcut s) { return s.keyCode != UINT32_MAX; }
+MSShortcut MSShortcutFor(MSAction action);
+void MSSetShortcut(MSAction action, MSShortcut s);
+NSString *MSActionTitle(MSAction action);
+NSString *MSShortcutLabel(MSShortcut s);
+/// For NSMenuItem: the key equivalent ("" if it has none) and its modifier flags.
+NSString *MSShortcutMenuKey(MSShortcut s, NSEventModifierFlags *flags);
+/// A click-to-record shortcut field, like System Settings' keyboard shortcuts.
+@interface MSShortcutField : NSControl
+@property (nonatomic) MSAction shortcutAction;
+@end
+
+// ---- Native form building blocks (form.m), in the System Settings style. ----
+NSView *MSFormSection(NSString *_Nullable title, NSString *_Nullable footnote, NSArray<NSView *> *rows);
+NSView *MSFormRow(NSString *label, NSString *_Nullable detail, NSView *_Nullable control);
+NSView *MSFormFullRow(NSView *content);
+NSScrollView *MSFormPage(NSArray<NSView *> *sections, CGFloat inset);
+NSImage *MSSettingsIcon(NSString *symbol, NSColor *color, CGFloat size);
+
+// ---- Annotations (annotate.m). ----
+typedef NS_ENUM(NSInteger, MSAnnotationKind) { MSAnnotateGlass = 1, MSAnnotateFrost, MSAnnotateSpotlight, MSAnnotateHighlight };
+@interface MSAnnotation : NSObject <NSCopying>
+@property MSAnnotationKind kind;
+@property CGRect rect;  // normalized to the source image, top-left origin
++ (instancetype)annotation:(MSAnnotationKind)kind rect:(CGRect)rect;
+@end
+/// Draw annotations onto a source image. `scale` is source pixels per point (sizes rims, blurs, radii).
+CIImage *MSApplyAnnotations(CIImage *src, NSArray<MSAnnotation *> *annotations, double scale);
+NSString *MSAnnotationName(MSAnnotationKind kind);
 
 // ---- App helpers. ----
 void MSEditorsChanged(void);
