@@ -8,13 +8,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum Tool: Int, CaseIterable, Identifiable {
-    case select, circle, arrow
+    case select, circle, arrow, crop
     var id: Self { self }
     var title: String {
         switch self {
         case .select: "Select"
         case .circle: "Circle"
         case .arrow: "Arrow"
+        case .crop: "Crop"
         }
     }
     var symbol: String {
@@ -22,6 +23,7 @@ enum Tool: Int, CaseIterable, Identifiable {
         case .select: "cursorarrow"
         case .circle: "circle"
         case .arrow: "arrow.up.right"
+        case .crop: "crop"
         }
     }
     var key: Character {
@@ -29,6 +31,7 @@ enum Tool: Int, CaseIterable, Identifiable {
         case .select: "v"
         case .circle: "o"
         case .arrow: "a"
+        case .crop: "c"
         }
     }
 }
@@ -91,11 +94,17 @@ struct MarkDrawing {
     }
 }
 
+let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+/// Screenshot-normalized point -> normalized within the crop, and back.
+func toCrop(_ p: CGPoint, _ c: CGRect) -> CGPoint { CGPoint(x: (p.x - c.minX) / c.width, y: (p.y - c.minY) / c.height) }
+func fromCrop(_ p: CGPoint, _ c: CGRect) -> CGPoint { CGPoint(x: c.minX + p.x * c.width, y: c.minY + p.y * c.height) }
+
 /// The finished still at export size: the styled image plus marks, for ImageRenderer.
 struct StillComposite: View {
     let image: CGImage
     let layout: MSLayout
     let marks: [Mark]
+    let crop: CGRect
     let size: CGSize  // export points
 
     var body: some View {
@@ -104,7 +113,10 @@ struct StillComposite: View {
         ZStack {
             Image(decorative: image, scale: 1).resizable().frame(width: size.width, height: size.height)
             SwiftUI.Canvas { ctx, _ in
-                let d = MarkDrawing(map: { CGPoint(x: (L.x + $0.x * L.w) * k, y: (L.y + $0.y * L.h) * k) }, k: 1)
+                let d = MarkDrawing(map: { p in
+                    let c = toCrop(p, crop)
+                    return CGPoint(x: (L.x + c.x * L.w) * k, y: (L.y + c.y * L.h) * k)
+                }, k: 1)
                 for m in marks { d.draw(m, in: &ctx) }
             }
             .frame(width: size.width, height: size.height)
@@ -133,6 +145,8 @@ final class EditorModel: ObservableObject {
     @Published var preview: CGImage?
     @Published var previewLayout = MSLayout()
     @Published var exportProgress: Double?
+    @Published var crop = unitRect           // normalized to the screenshot, top-left origin
+    @Published var zoom: CGFloat = 1         // canvas magnification; 1 fits the window
     @AppStorage("mark.color") var defaultColor = 0
     @AppStorage("mark.width") var defaultWidth = 5.0
     var viewWidth: CGFloat = 1000 { didSet { if abs(viewWidth - oldValue) > 80 { restyle() } } }
@@ -191,7 +205,21 @@ final class EditorModel: ObservableObject {
 
     // ---- Rendering ----
 
-    var exportWidth: Double { image.map { MSStillExportWidth($0, pixelScale, style) } ?? 1920 }
+    /// The screenshot after cropping.
+    var workImage: CGImage? {
+        guard let image else { return nil }
+        if crop == unitRect { return image }
+        let W = CGFloat(image.width), H = CGFloat(image.height)
+        let r = CGRect(x: crop.minX * W, y: crop.minY * H, width: crop.width * W, height: crop.height * H).integral
+        return image.cropping(to: r) ?? image
+    }
+
+    func setCrop(_ r: CGRect) {
+        crop = r.intersection(unitRect)
+        restyle()
+    }
+
+    var exportWidth: Double { workImage.map { MSStillExportWidth($0, pixelScale, style) } ?? 1920 }
 
     /// The look changed: re-render once per runloop turn, off the main thread.
     func restyle() {
@@ -210,7 +238,7 @@ final class EditorModel: ObservableObject {
             if player.rate == 0 { player.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero) }
             return
         }
-        guard let image else { return }
+        guard let image = workImage else { return }
         generation += 1
         let gen = generation, scale = pixelScale
         let style = self.style.copy() as! MSStyle
@@ -230,11 +258,11 @@ final class EditorModel: ObservableObject {
     // ---- Copy / export ----
 
     func stillPNG() -> Data? {
-        guard let image else { return nil }
+        guard let image = workImage else { return nil }
         var L = MSLayout()
         guard let base = MSRenderStill(image, pixelScale, style, exportWidth, &L) else { return nil }
         if marks.isEmpty { return MSPNGData(base) }
-        let r = ImageRenderer(content: StillComposite(image: base, layout: L, marks: marks,
+        let r = ImageRenderer(content: StillComposite(image: base, layout: L, marks: marks, crop: crop,
                                                       size: CGSize(width: L.out_w / 2, height: L.out_h / 2)))
         r.scale = 2
         return r.cgImage.map(MSPNGData)
@@ -310,47 +338,62 @@ final class EditorModel: ObservableObject {
 struct CanvasView: View {
     @ObservedObject var m: EditorModel
     @FocusState private var focused: Bool
-    @State private var mode = 0          // 0 none, 1 create, 2 move, 3 handle
+    @State private var mode = 0          // 0 none, 1 create, 2 move, 3 handle, 4 crop
     @State private var handleIndex = 0
     @State private var startMark: Mark?
     @State private var draft: Mark?
+    @State private var cropDraft = CGRect.zero
+    @State private var pinchBase: CGFloat?
 
     var body: some View {
         GeometryReader { geo in
-            let ir = imageRect(geo.size)
-            ZStack(alignment: .topLeading) {
-                if let img = m.preview, ir.width > 0 {
-                    let plain = !m.style.backgroundEnabled
-                    Image(decorative: img, scale: 1)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: ir.width, height: ir.height)
-                        .clipShape(RoundedRectangle(cornerRadius: plain ? 6 : 2, style: .continuous))
-                        .shadow(color: .black.opacity(plain ? 0.25 : 0.15), radius: plain ? 18 : 10, y: 6)
-                        .offset(x: ir.minX, y: ir.minY)
+            let (ir, content) = layout(geo.size)
+            ScrollView([.horizontal, .vertical]) {
+                ZStack(alignment: .topLeading) {
+                    if let img = m.preview, ir.width > 0 {
+                        let plain = !m.style.backgroundEnabled
+                        Image(decorative: img, scale: 1)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: ir.width, height: ir.height)
+                            .clipShape(RoundedRectangle(cornerRadius: plain ? 6 : 2, style: .continuous))
+                            .shadow(color: .black.opacity(plain ? 0.25 : 0.15), radius: plain ? 18 : 10, y: 6)
+                            .offset(x: ir.minX, y: ir.minY)
+                    }
+                    SwiftUI.Canvas { ctx, size in
+                        guard ir.width > 0 else { return }
+                        let d = MarkDrawing(map: { view($0, ir) }, k: ir.width / (m.exportWidth / 2))
+                        var marks = ctx
+                        marks.clip(to: Path(ir))
+                        for mark in m.marks { d.draw(mark, in: &marks) }
+                        if let draft { d.draw(draft, in: &marks) }
+                        if let s = m.selected { drawSelection(s, ir, &ctx) }
+                        if mode == 4, cropDraft.width > 0 { drawCrop(cropDraft, ir, size, &ctx) }
+                    }
+                    .allowsHitTesting(false)
                 }
-                SwiftUI.Canvas { ctx, _ in
-                    guard ir.width > 0 else { return }
-                    let d = MarkDrawing(map: { view($0, ir) }, k: ir.width / (m.exportWidth / 2))
-                    for mark in m.marks { d.draw(mark, in: &ctx) }
-                    if let draft { d.draw(draft, in: &ctx) }
-                    if let s = m.selected { drawSelection(s, ir, &ctx) }
+                .frame(width: content.width, height: content.height, alignment: .topLeading)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        if mode == 0 { down(v.startLocation, ir) }
+                        dragged(v.location, v.startLocation, ir)
+                    }
+                    .onEnded { _ in up(ir) })
+                .onContinuousHover { phase in
+                    if case .active = phase, m.tool != .select { NSCursor.crosshair.set() } else { NSCursor.arrow.set() }
                 }
-                .allowsHitTesting(false)
             }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
+            .scrollIndicators(m.zoom > 1 ? .automatic : .never)
+            .simultaneousGesture(MagnifyGesture()
                 .onChanged { v in
-                    if mode == 0 { down(v.startLocation, ir) }
-                    dragged(v.location, v.startLocation, ir)
+                    let base = pinchBase ?? m.zoom
+                    pinchBase = base
+                    m.zoom = min(max(base * v.magnification, 1), 8)
                 }
-                .onEnded { _ in up() })
-            .onContinuousHover { phase in
-                if case .active = phase, m.tool != .select { NSCursor.crosshair.set() } else { NSCursor.arrow.set() }
-            }
-            .onAppear { m.viewWidth = geo.size.width }
-            .onChange(of: geo.size.width) { _, w in m.viewWidth = w }
+                .onEnded { _ in pinchBase = nil })
+            .onAppear { m.viewWidth = ir.width }
+            .onChange(of: ir.width) { _, w in m.viewWidth = w }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         .focusable()
@@ -369,25 +412,31 @@ struct CanvasView: View {
 
     // ---- Geometry ----
 
-    private func imageRect(_ bounds: CGSize) -> CGRect {
+    /// Where the image sits, and how big the scrollable content is (bigger than the view when zoomed in).
+    private func layout(_ bounds: CGSize) -> (CGRect, CGSize) {
         let L = m.previewLayout
-        guard L.out_w > 0 else { return .zero }
-        let area = CGRect(x: 32, y: 28, width: bounds.width - 64, height: bounds.height - 56)
-        let f = min(area.width / L.out_w, area.height / L.out_h)
-        guard f > 0 else { return .zero }
+        guard L.out_w > 0, bounds.width > 64, bounds.height > 56 else { return (.zero, bounds) }
+        let f = min((bounds.width - 64) / L.out_w, (bounds.height - 56) / L.out_h) * m.zoom
         let w = (L.out_w * f).rounded(), h = (L.out_h * f).rounded()
-        return CGRect(x: (area.midX - w / 2).rounded(), y: (area.midY - h / 2).rounded(), width: w, height: h)
+        let content = CGSize(width: max(bounds.width, w + 64), height: max(bounds.height, h + 56))
+        return (CGRect(x: ((content.width - w) / 2).rounded(), y: ((content.height - h) / 2).rounded(), width: w, height: h), content)
     }
 
     private func view(_ n: CGPoint, _ ir: CGRect) -> CGPoint {
-        let L = m.previewLayout, f = ir.width / L.out_w
-        return CGPoint(x: ir.minX + (L.x + n.x * L.w) * f, y: ir.minY + (L.y + n.y * L.h) * f)
+        let L = m.previewLayout, f = ir.width / L.out_w, c = toCrop(n, m.crop)
+        return CGPoint(x: ir.minX + (L.x + c.x * L.w) * f, y: ir.minY + (L.y + c.y * L.h) * f)
     }
 
     private func norm(_ p: CGPoint, _ ir: CGRect) -> CGPoint {
         let L = m.previewLayout, f = ir.width / L.out_w
         let x = ((p.x - ir.minX) / f - L.x) / L.w, y = ((p.y - ir.minY) / f - L.y) / L.h
-        return CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1))
+        return fromCrop(CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1)), m.crop)
+    }
+
+    /// The screenshot's area on screen (inside any background padding).
+    private func contentRect(_ ir: CGRect) -> CGRect {
+        let a = view(m.crop.origin, ir), b = view(CGPoint(x: m.crop.maxX, y: m.crop.maxY), ir)
+        return CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)
     }
 
     /// Circle: the four corners of its box. Arrow: tail and tip.
@@ -412,29 +461,50 @@ struct CanvasView: View {
     }
 
     private func drawSelection(_ s: Mark, _ ir: CGRect, _ ctx: inout GraphicsContext) {
-        let hs = handles(s, ir)
         if s.kind == .circle {
             let a = view(s.a, ir), b = view(s.b, ir)
             let r = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
             ctx.stroke(Path(r), with: .color(.accentColor.opacity(0.8)), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
         }
-        for h in hs {
+        for h in handles(s, ir) {
             let r = CGRect(x: h.x - 5, y: h.y - 5, width: 10, height: 10)
             ctx.fill(Path(ellipseIn: r), with: .color(.white))
             ctx.stroke(Path(ellipseIn: r), with: .color(.accentColor), lineWidth: 1.5)
         }
     }
 
+    /// Dim everything outside the new crop, with a rule-of-thirds grid inside, like Photos.
+    private func drawCrop(_ r: CGRect, _ ir: CGRect, _ size: CGSize, _ ctx: inout GraphicsContext) {
+        var outside = Path(contentRect(ir))
+        outside.addRect(r)
+        ctx.fill(outside, with: .color(.black.opacity(0.5)), style: FillStyle(eoFill: true))
+        var grid = Path()
+        for i in 1...2 {
+            let x = r.minX + r.width * CGFloat(i) / 3, y = r.minY + r.height * CGFloat(i) / 3
+            grid.move(to: CGPoint(x: x, y: r.minY)); grid.addLine(to: CGPoint(x: x, y: r.maxY))
+            grid.move(to: CGPoint(x: r.minX, y: y)); grid.addLine(to: CGPoint(x: r.maxX, y: y))
+        }
+        ctx.stroke(grid, with: .color(.white.opacity(0.45)), lineWidth: 0.5)
+        ctx.stroke(Path(r), with: .color(.white), lineWidth: 1.5)
+    }
+
     // ---- Mouse ----
 
     private func down(_ p: CGPoint, _ ir: CGRect) {
         focused = true
-        if m.tool != .select {
-            guard ir.contains(p) else { mode = -1; return }
+        switch m.tool {
+        case .crop:
+            mode = contentRect(ir).contains(p) ? 4 : -1
+            cropDraft = .zero
+            return
+        case .circle, .arrow:
+            guard contentRect(ir).contains(p) else { mode = -1; return }
             let n = norm(p, ir)
             draft = Mark(kind: m.tool == .circle ? .circle : .arrow, a: n, b: n, color: m.defaultColor, width: m.defaultWidth)
             mode = 1
             return
+        case .select:
+            break
         }
         if let s = m.selected {
             for (i, h) in handles(s, ir).enumerated() where hypot(p.x - h.x, p.y - h.y) <= 9 {
@@ -461,7 +531,6 @@ struct CanvasView: View {
             guard let s = startMark, let i = m.selectedIndex else { return }
             let o = norm(start, ir)
             var dx = n.x - o.x, dy = n.y - o.y
-            // Keep the whole mark on the image.
             dx = min(max(dx, -min(s.a.x, s.b.x)), 1 - max(s.a.x, s.b.x))
             dy = min(max(dy, -min(s.a.y, s.b.y)), 1 - max(s.a.y, s.b.y))
             m.marks[i].a = CGPoint(x: s.a.x + dx, y: s.a.y + dy)
@@ -471,27 +540,37 @@ struct CanvasView: View {
             if s.kind == .arrow {
                 if handleIndex == 0 { m.marks[i].a = n } else { m.marks[i].b = n }
             } else {
-                // Corner handles: 0 a, 1 (b.x, a.y), 2 (a.x, b.y), 3 b.
                 var a = s.a, b = s.b
                 if handleIndex == 0 || handleIndex == 2 { a.x = n.x } else { b.x = n.x }
                 if handleIndex == 0 || handleIndex == 1 { a.y = n.y } else { b.y = n.y }
                 m.marks[i].a = a
                 m.marks[i].b = b
             }
+        case 4:
+            let c = contentRect(ir)
+            let q = CGPoint(x: min(max(p.x, c.minX), c.maxX), y: min(max(p.y, c.minY), c.maxY))
+            cropDraft = CGRect(x: min(start.x, q.x), y: min(start.y, q.y), width: abs(q.x - start.x), height: abs(q.y - start.y))
         default:
             break
         }
     }
 
-    private func up() {
+    private func up(_ ir: CGRect) {
         if mode == 1, let d = draft, hypot(d.b.x - d.a.x, d.b.y - d.a.y) > 0.01 {
             m.marks.append(d)
             m.setTool(.select)
             m.selectedID = d.id
         }
+        if mode == 4, cropDraft.width > 12, cropDraft.height > 12 {
+            let a = norm(cropDraft.origin, ir), b = norm(CGPoint(x: cropDraft.maxX, y: cropDraft.maxY), ir)
+            m.setCrop(CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y))
+            m.zoom = 1
+            m.setTool(.select)
+        }
         mode = 0
         draft = nil
         startMark = nil
+        cropDraft = .zero
     }
 }
 
@@ -569,6 +648,27 @@ struct Inspector: View {
                          : "Drag to move, drag the handles to reshape.")
                 }
             }
+            if !m.isVideo {
+                Section {
+                    LabeledContent("Zoom") {
+                        HStack(spacing: 8) {
+                            Text("\(Int((m.zoom * 100).rounded())) %").monospacedDigit().foregroundStyle(.secondary)
+                            ControlGroup {
+                                Button { m.zoom = max(1, m.zoom / 1.25) } label: { Image(systemName: "minus.magnifyingglass") }
+                                Button { m.zoom = min(8, m.zoom * 1.25) } label: { Image(systemName: "plus.magnifyingglass") }
+                            }
+                            .fixedSize()
+                        }
+                    }
+                    LabeledContent("Crop") {
+                        Button("Reset") { m.setCrop(unitRect) }.disabled(m.crop == unitRect)
+                    }
+                } header: {
+                    Text("Crop and zoom")
+                } footer: {
+                    Text("Pick Crop (C) and drag over the part to keep. Pinch or ⌘+ / ⌘− to zoom the view, ⌘0 to fit.")
+                }
+            }
             Section {
                 LabeledContent("Use this look for new captures") {
                     Button("Save as Default") { m.style.saveAsDefault() }
@@ -626,6 +726,18 @@ struct EditorView: View {
             }
         }
         .frame(minWidth: 560, minHeight: 420)
+        .background {
+            if !m.isVideo {
+                Group {
+                    Button("Zoom In") { m.zoom = min(8, m.zoom * 1.25) }.keyboardShortcut("+")
+                    Button("Zoom In") { m.zoom = min(8, m.zoom * 1.25) }.keyboardShortcut("=")
+                    Button("Zoom Out") { m.zoom = max(1, m.zoom / 1.25) }.keyboardShortcut("-")
+                    Button("Actual Size") { m.zoom = 1 }.keyboardShortcut("0")
+                }
+                .opacity(0)
+                .allowsHitTesting(false)
+            }
+        }
         .inspector(isPresented: $inspector) {
             Inspector(m: m)
                 .inspectorColumnWidth(min: 260, ideal: 290, max: 360)
@@ -675,7 +787,7 @@ struct EditorView: View {
             .padding(20)
         }
         .navigationTitle(m.title)
-        .navigationSubtitle(m.image.map { "\($0.width) × \($0.height)" } ?? "")
+        .navigationSubtitle(m.workImage.map { "\($0.width) × \($0.height)" } ?? "")
     }
 }
 
@@ -733,6 +845,7 @@ public func MSUISelftestWindows(_ dir: NSString, _ shot: CGImage) {
             Mark(kind: .arrow, a: CGPoint(x: 0.80, y: 0.85), b: CGPoint(x: 0.53, y: 0.62), color: 0, width: 5),
         ]
         m.selectedID = m.marks[1].id
+        m.crop = CGRect(x: 0.1, y: 0.2, width: 0.85, height: 0.75)
         EditorWindow.open(m)
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 1.2))
         let out = URL(fileURLWithPath: dir as String)

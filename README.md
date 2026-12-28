@@ -4,6 +4,7 @@ Polished screenshots and screen recordings for macOS, for showing new features t
 
 - **Capture bar** in native Liquid Glass (macOS 26+): pick the entire screen, a window (hover and click), or an area (drag).
 - **Screenshots** land in an editor. Out of the box you get the plain capture; switch on **Background** for a gradient, padding, rounded corners and a soft shadow.
+- **Crop** (C) by dragging over the part to keep (Reset in the inspector), and **zoom** the view with a pinch or ⌘+ / ⌘− / ⌘0.
 - **Circles and arrows** from the tools in the window toolbar (keys V, O, A): drag to draw, select to move or reshape by the handles, ⌫ to delete. Color and line width in the inspector; your last choice is used for the next one.
 - **Recordings** hide the real cursor and redraw a smoothed one. The camera **zooms toward your clicks automatically** and eases back out. Click ripples show where you clicked. Zoom amount, zoom speed and how long it lingers are adjustable. Export as MP4 at 1080p, 1440p or 4K.
 - Native SwiftUI interface: System Settings-style Settings, a Preview-style editor with toolbar tools and an inspector, Liquid Glass capture bar and HUD.
@@ -43,6 +44,8 @@ blood build myscreen.main -o build/myscreen
 ```
 
 `--selftest` needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and a marked-up export (`marked.png`), so you can check changes by eye.
+
+The app icon is drawn in code: `xcrun swift scripts/make-icon.swift && iconutil -c icns build/AppIcon.iconset -o assets/AppIcon.icns`.
 
 ## How it's built
 
