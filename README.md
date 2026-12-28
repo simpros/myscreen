@@ -18,9 +18,10 @@ Press **⇧⌘6** anywhere to open the capture bar, or to stop a recording. Raw 
 ## Build and run
 
 ```sh
-./scripts/bundle.sh          # builds build/MyScreen.app
-open build/MyScreen.app
+./scripts/install.sh   # build, install to /Applications (or ~/Applications), relaunch
 ```
+
+Run it again after pulling changes. `./scripts/bundle.sh` only builds `build/MyScreen.app`.
 
 The first capture asks for **Screen & System Audio Recording** permission. The app is signed ad hoc by default, so macOS asks again after each rebuild. To stop that, sign with a stable identity:
 
