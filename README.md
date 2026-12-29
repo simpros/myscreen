@@ -47,7 +47,7 @@ blood build myscreen.main -o build/myscreen
 
 `--selftest` alone needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and a marked-up export (`marked.png`), so you can check changes by eye.
 
-The app icon is drawn in code: `xcrun swift scripts/make-icon.swift && iconutil -c icns build/AppIcon.iconset -o assets/AppIcon.icns`.
+The app icon is an Icon Composer document, `assets/AppIcon.icon`, generated in code: `xcrun swift scripts/make-icon.swift && ./scripts/compile-icon.sh` (open it in Icon Composer to tweak the glass). `bundle.sh` compiles it into the Liquid Glass `Assets.car`.
 
 ## How it's built
 

@@ -17,7 +17,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp build/libMyScreenUI.dylib "$APP/Contents/Frameworks/"
 cp build/myscreen "$APP/Contents/MacOS/MyScreen"
-[ -f assets/AppIcon.icns ] && cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# The icon is assets/AppIcon.icon (Icon Composer). Xcode 26+'s actool compiles it into the Liquid Glass
+# Assets.car; without actool, ship the committed AppIcon.icns.
+if xcrun --find actool >/dev/null 2>&1 && ./scripts/compile-icon.sh >/dev/null; then
+    cp build/icon/Assets.car build/icon/AppIcon.icns "$APP/Contents/Resources/"
+else
+    cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -29,6 +35,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>MyScreen</string>
     <key>CFBundleExecutable</key><string>MyScreen</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
     <key>CFBundleVersion</key><string>${VERSION}</string>

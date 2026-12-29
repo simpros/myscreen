@@ -33,13 +33,24 @@ pub struct Segment {
 
 // Clicks closer than this stay in one zoom segment.
 priv const CLICK_GAP: f64 = 3.0
-// The camera starts moving this long before the first click, so it lands as the click happens.
-priv const LEAD: f64 = 0.6
 // Segments closer than this merge, so the camera never bounces out and straight back in.
 priv const MERGE_GAP: f64 = 1.2
 // Cursor spring stiffness (critically damped): quick, but never jittery.
 priv const CURSOR_OMEGA: f64 = 16.0
 priv const PULSE_SECONDS: f64 = 0.4
+// How far a zoomed view moves its focus toward the middle of the frame (0 keeps the focus where it
+// sits on screen, 1 centers it). In between keeps context around clicks near the edges.
+priv const CENTERING: f64 = 0.6
+// The cursor may wander this fraction of the viewport (from its center) before the camera follows.
+priv const SAFE: f64 = 0.35
+// Pans longer than half a viewport pull the zoom back so the move reads as "out, across, in";
+// shorter ones (following the cursor) keep the zoom steady.
+priv const PAN_DIP: f64 = 2.0
+// Zooming out is gentler than zooming in.
+priv const OUT_EASE: f64 = 0.7
+
+/// Seconds the camera starts moving before a click so it has (almost) settled when the click lands.
+pub fn lead_time(camera_speed: f64) -> f64 { std.f64.clamp(4.0 / camera_speed, 0.3, 1.5) }
 
 @derive(Copy)
 priv struct Spring {
@@ -63,8 +74,8 @@ priv fn ev_y(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE + 2] }
 priv fn ev_click(events: [f64], i: u64) -> bool { events[i * EVENT_STRIDE + 3] > 0.5 }
 
 /// Group clicks into zoom segments. Events must be sorted by time.
-/// `hold`: seconds the camera stays zoomed after the last click of a group.
-pub fn segments(events: [f64], duration: f64, hold: f64) -> Vec<Segment> {
+/// `hold`: seconds the camera stays zoomed after the last click of a group; `lead`: seconds before the first.
+pub fn segments(events: [f64], duration: f64, hold: f64, lead: f64) -> Vec<Segment> {
     let out: Vec<Segment> = []
     let open = false
     let start = 0.0
@@ -78,7 +89,7 @@ pub fn segments(events: [f64], duration: f64, hold: f64) -> Vec<Segment> {
         }
         if open { push_segment(mut out, start, last + hold) }
         open = true
-        start = std.f64.max(0.0, t - LEAD)
+        start = std.f64.max(0.0, t - lead)
         last = t
     }
     if open { push_segment(mut out, start, last + hold) }
@@ -142,16 +153,49 @@ pub fn frame_count(o: Options) -> u64 {
     (o.duration * o.fps).to_u64() + 1
 }
 
+/// Where a viewport of `zoom` sits (its center) when it shows focus point `f`; `p` is how far the
+/// zoom-in has progressed (0..1). At p = 0 the view is the whole frame, and on the way in the focus
+/// point stays put on screen while it drifts toward the middle, so the camera never swings sideways.
+pub fn view_center(f: f64, zoom: f64, p: f64) -> f64 {
+    let z = std.f64.max(zoom, 1.0)
+    clamp_center(f + (0.5 - f) * (1.0 - CENTERING * p) / z, z)
+}
+
+/// Index of the click the camera should be heading for at `t`: the latest click whose lead has
+/// started, or else the next one. `clicks` holds event indices of clicks. Returns clicks.len() if none.
+priv fn focus_click(events: [f64], clicks: [u64], t: f64, lead: f64) -> u64 {
+    let n = clicks.len()
+    if n == 0 { return 0 }
+    let best = n
+    for j in 0..n {
+        if ev_t(events, clicks[j]) - lead <= t { best = j } else {
+            if best == n { best = j }
+            break
+        }
+    }
+    best
+}
+
 /// Fill `out` (frame_count(o) * FRAME_STRIDE values) with the camera track.
 pub fn plan(events: [f64], o: Options, mut out: [f64]) {
     let frames = frame_count(o)
-    let segs = if o.auto_zoom { segments(events, o.duration, std.f64.max(o.hold, 0.0)) } else { [] }
-    let dt = 1.0 / o.fps
     let omega = std.f64.clamp(o.camera_speed, 0.5, 30.0)
+    let lead = lead_time(omega)
+    let max_zoom = std.f64.max(o.zoom, 1.0)
+    let segs = if o.auto_zoom { segments(events, o.duration, std.f64.max(o.hold, 0.0), lead) } else { [] }
+    let clicks: Vec<u64> = []
+    for i in 0..event_count(events) {
+        if ev_click(events, i) { clicks.push(i) }
+    }
+    let dt = 1.0 / o.fps
     let start = cursor_at(events, 0.0, mut 0)
-    let cx = Spring { x: 0.5, v: 0.0 }
-    let cy = Spring { x: 0.5, v: 0.0 }
-    let z = Spring { x: 1.0, v: 0.0 }
+    // The camera is a focus point plus a zoom (springed in log space, so in and out feel even).
+    let fx = Spring { x: 0.5, v: 0.0 }
+    let fy = Spring { x: 0.5, v: 0.0 }
+    let lz = Spring { x: 0.0, v: 0.0 }
+    let goal_x = 0.5
+    let goal_y = 0.5
+    let goal_click = clicks.len()
     let px = Spring { x: start.0, v: 0.0 }
     let py = Spring { x: start.1, v: 0.0 }
     let search: u64 = 0
@@ -166,18 +210,46 @@ pub fn plan(events: [f64], o: Options, mut out: [f64]) {
         let cur_x = if o.smooth_cursor { px.x } else { raw.0 }
         let cur_y = if o.smooth_cursor { py.x } else { raw.1 }
         let zoomed = in_segment(segs.view_of(), t)
-        let target_zoom = if zoomed { o.zoom } else { 1.0 }
-        let tx = if zoomed { clamp_center(cur_x, o.zoom) } else { 0.5 }
-        let ty = if zoomed { clamp_center(cur_y, o.zoom) } else { 0.5 }
-        if f > 0 {
-            z = z.step(target_zoom, omega, dt)
-            cx = cx.step(tx, omega, dt)
-            cy = cy.step(ty, omega, dt)
+        if zoomed {
+            // Head for the click that's coming (or just happened), looking ahead by the lead time.
+            let c = focus_click(events, clicks.view_of(), t, lead)
+            if c < clicks.len() && c != goal_click {
+                goal_click = c
+                goal_x = ev_x(events, clicks[c])
+                goal_y = ev_y(events, clicks[c])
+            } else {
+                // Between clicks, follow the cursor only once it leaves the middle of the view.
+                let vx = view_center(goal_x, max_zoom, 1.0)
+                let vy = view_center(goal_y, max_zoom, 1.0)
+                let reach = SAFE / max_zoom
+                if std.f64.abs(cur_x - vx) > reach || std.f64.abs(cur_y - vy) > reach {
+                    goal_x = cur_x
+                    goal_y = cur_y
+                }
+            }
         }
-        let zoom = std.f64.max(z.x, 1.0)
+        // A far pan pulls the zoom back while it travels.
+        let dx = goal_x - fx.x
+        let dy = goal_y - fy.x
+        let far = std.f64.max(0.0, std.f64.sqrt(dx * dx + dy * dy) - 0.5 / max_zoom)
+        let target_zoom = if zoomed { std.f64.max(1.0, max_zoom / (1.0 + PAN_DIP * far)) } else { 1.0 }
+        let target_lz = std.f64.ln(target_zoom)
+        if f > 0 {
+            let zo = if target_lz < lz.x { omega * OUT_EASE } else { omega }
+            lz = lz.step(target_lz, zo, dt)
+            fx = fx.step(goal_x, omega, dt)
+            fy = fy.step(goal_y, omega, dt)
+        }
+        let zoom = std.f64.max(std.f64.exp(lz.x), 1.0)
+        // Fully zoomed out, the focus is invisible: jump it to the goal so zooming in starts on target.
+        if zoom < 1.01 {
+            fx = Spring { x: goal_x, v: 0.0 }
+            fy = Spring { x: goal_y, v: 0.0 }
+        }
+        let p = if max_zoom > 1.0001 { std.f64.clamp(std.f64.ln(zoom) / std.f64.ln(max_zoom), 0.0, 1.0) } else { 0.0 }
         let base = f * FRAME_STRIDE
-        out[base] = clamp_center(cx.x, zoom)
-        out[base + 1] = clamp_center(cy.x, zoom)
+        out[base] = view_center(fx.x, zoom, p)
+        out[base + 1] = view_center(fy.x, zoom, p)
         out[base + 2] = zoom
         out[base + 3] = std.f64.clamp(cur_x, 0.0, 1.0)
         out[base + 4] = std.f64.clamp(cur_y, 0.0, 1.0)

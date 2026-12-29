@@ -6,7 +6,7 @@ priv fn opts(duration: f64) -> Options { Options { duration, fps: 30.0 } }
 
 test "clicks close together share one zoom segment" {
     let ev: Vec<f64> = [1.0, 0.2, 0.2, 1.0, 2.0, 0.3, 0.3, 1.0, 10.0, 0.8, 0.8, 1.0]
-    let s = segments(ev.view_of(), 20.0, 1.6)
+    let s = segments(ev.view_of(), 20.0, 1.6, 0.6)
     assert s.len() == 2
     assert s[0].start == 0.4
     assert s[1].end == 11.6
@@ -14,12 +14,12 @@ test "clicks close together share one zoom segment" {
 
 test "nearby segments merge" {
     let ev: Vec<f64> = [1.0, 0.5, 0.5, 1.0, 4.2, 0.5, 0.5, 1.0]
-    assert segments(ev.view_of(), 20.0, 1.6).len() == 1
+    assert segments(ev.view_of(), 20.0, 1.6, 0.6).len() == 1
 }
 
 test "a segment never runs past the end" {
     let ev: Vec<f64> = [4.5, 0.5, 0.5, 1.0]
-    assert segments(ev.view_of(), 5.0, 1.6)[0].end == 5.0
+    assert segments(ev.view_of(), 5.0, 1.6, 0.6)[0].end == 5.0
 }
 
 test "the viewport stays inside the frame" {
@@ -54,8 +54,8 @@ test "without auto zoom the camera stays put" {
 
 test "a longer hold keeps the camera zoomed longer" {
     let ev: Vec<f64> = [1.0, 0.5, 0.5, 1.0]
-    assert segments(ev.view_of(), 20.0, 1.0)[0].end == 2.0
-    assert segments(ev.view_of(), 20.0, 4.0)[0].end == 5.0
+    assert segments(ev.view_of(), 20.0, 1.0, 0.6)[0].end == 2.0
+    assert segments(ev.view_of(), 20.0, 4.0, 0.6)[0].end == 5.0
 }
 
 test "a faster camera arrives sooner" {
@@ -68,4 +68,58 @@ test "a faster camera arrives sooner" {
     plan(ev.view_of(), fast, mut b)
     let at = 30 * FRAME_STRIDE + 2
     assert b[at] > a[at]
+}
+
+priv fn run(ev: Vec<f64>, o: Options) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(frame_count(o) * FRAME_STRIDE, 0.0)
+    plan(ev.view_of(), o, mut out)
+    out
+}
+
+test "zooming in heads straight for the click, without swinging" {
+    let ev: Vec<f64> = [0.0, 0.85, 0.8, 0.0, 2.0, 0.85, 0.8, 1.0]
+    let out = run(ev, opts(5.0))
+    let prev = 0.5
+    for f in 0..60 {
+        let cx = out[f * FRAME_STRIDE]
+        assert cx >= prev - 0.000001
+        prev = cx
+    }
+}
+
+test "the camera has nearly arrived when the click lands" {
+    let ev: Vec<f64> = [0.0, 0.5, 0.5, 0.0, 2.0, 0.5, 0.5, 1.0]
+    let out = run(ev, opts(5.0))
+    assert out[60 * FRAME_STRIDE + 2] > 1.65
+}
+
+test "small cursor moves while zoomed don't pan the camera" {
+    let ev: Vec<f64> = [0.0, 0.5, 0.5, 0.0, 1.0, 0.5, 0.5, 1.0, 2.0, 0.55, 0.52, 0.0, 2.5, 0.47, 0.5, 0.0, 3.0, 0.5, 0.5, 1.0]
+    let out = run(ev, opts(6.0))
+    for f in 45..100 {
+        assert std.f64.abs(out[f * FRAME_STRIDE] - 0.5) < 0.000001
+    }
+}
+
+test "the camera follows the cursor once it leaves the view" {
+    let ev: Vec<f64> = [0.0, 0.3, 0.3, 0.0, 1.0, 0.3, 0.3, 1.0, 1.5, 0.75, 0.3, 0.0, 3.5, 0.75, 0.3, 1.0]
+    let out = run(ev, opts(6.0))
+    assert out[60 * FRAME_STRIDE] > 0.55
+}
+
+test "a zoomed view at the middle stays centered" {
+    assert view_center(0.5, 2.0, 1.0) == 0.5
+    assert view_center(0.9, 1.0, 0.0) == 0.5
+    assert view_center(1.0, 2.0, 1.0) == 0.75
+}
+
+test "a long pan between clicks pulls the zoom back, then returns" {
+    let ev: Vec<f64> = [0.0, 0.1, 0.1, 0.0, 1.0, 0.1, 0.1, 1.0, 3.0, 0.9, 0.9, 1.0]
+    let out = run(ev, opts(6.0))
+    let before = out[60 * FRAME_STRIDE + 2]
+    let lowest = before
+    for f in 60..90 { lowest = std.f64.min(lowest, out[f * FRAME_STRIDE + 2]) }
+    assert before > 1.7
+    assert lowest < 1.4
+    assert out[100 * FRAME_STRIDE + 2] > 1.6
 }
