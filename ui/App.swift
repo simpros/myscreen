@@ -2,6 +2,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import Vision
 
 @_cdecl("msui_app_run")
 public func msui_app_run() {
@@ -55,6 +56,7 @@ func placeAtBottom(_ p: NSWindow, of s: NSScreen) {
 struct CaptureBar: View {
     @AppStorage("mode") private var mode = 0
     let screenshot: () -> Void
+    let text: () -> Void
     let record: () -> Void
     let close: () -> Void
 
@@ -75,6 +77,9 @@ struct CaptureBar: View {
                 Button(action: screenshot) { Label("Screenshot", systemImage: "camera.viewfinder") }
                     .buttonStyle(.glass)
                     .help("Take a screenshot")
+                Button(action: text) { Label("Copy Text", systemImage: "text.viewfinder") }
+                    .buttonStyle(.glass)
+                    .help("Select an area and copy the text in it (\(MSShortcutLabel(MSShortcutFor(.captureText))))")
                 Button(action: record) { Label("Record", systemImage: "record.circle.fill") }
                     .buttonStyle(.glassProminent)
                     .tint(.red)
@@ -143,6 +148,99 @@ struct RecordingHUD: View {
     }
 }
 
+/// Run one recognition on a tiny image so the model is loaded before it's needed.
+nonisolated func warmUpTextRecognition() {
+    let ctx = CGContext(data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+    ctx?.setFillColor(gray: 1, alpha: 1)
+    ctx?.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+    if let img = ctx?.makeImage() { _ = recognizeText(in: img) }
+}
+
+/// Recognized text in reading order, one line per observed line. Runs off the main thread.
+nonisolated func recognizeText(in image: CGImage) -> String? {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = true
+    req.automaticallyDetectsLanguage = true
+    do { try VNImageRequestHandler(cgImage: image).perform([req]) } catch { return nil }
+    let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+    return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+struct Toast: View {
+    let message: String
+    let symbol: String
+    var body: some View {
+        Label(message, systemImage: symbol)
+            .font(.system(size: 14, weight: .medium))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .glassEffect(.regular, in: .capsule)
+            .padding(24)
+    }
+}
+
+/// The thumbnail that floats in the bottom-right corner after a screenshot.
+struct ScreenshotPreview: View {
+    let image: CGImage
+    let delete: () -> Void
+    let copy: () -> Void
+    let edit: () -> Void
+    let hover: (Bool) -> Void
+    @State private var hovering = false
+
+    private var size: CGSize {
+        let maxW = 220.0, maxH = 150.0
+        let w = Double(image.width), h = Double(image.height)
+        let k = min(maxW / w, maxH / h)
+        return CGSize(width: max(90, w * k), height: max(60, h * k))
+    }
+
+    var body: some View {
+        Image(decorative: image, scale: 1)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fill)
+            .frame(width: size.width, height: size.height)
+            .clipShape(.rect(cornerRadius: 12))
+            .overlay {
+                if hovering {
+                    ZStack {
+                        Color.black.opacity(0.18).clipShape(.rect(cornerRadius: 12))
+                        GlassEffectContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                previewButton("trash", "Delete", delete)
+                                previewButton("doc.on.doc", "Copy", copy)
+                                previewButton("pencil.and.outline", "Open in Editor", edit)
+                            }
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .padding(6)
+            .glassEffect(.regular, in: .rect(cornerRadius: 18))
+            .contentShape(.rect(cornerRadius: 18))
+            .onTapGesture(count: 2, perform: edit)
+            .onHover { h in
+                withAnimation(.easeOut(duration: 0.15)) { hovering = h }
+                hover(h)
+            }
+            .padding(20)  // room for the glass shadow and the margin to the screen edge
+    }
+
+    private func previewButton(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).frame(width: 20, height: 20)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
+        .help(help)
+    }
+}
+
 // ---- The controller ----
 
 @MainActor
@@ -170,6 +268,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
         }
         showBar()
+        // Vision loads its text model lazily, which can take many seconds; do it now, not on the first Copy Text.
+        Task.detached(priority: .utility) { warmUpTextRecognition() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -264,6 +364,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         let cap = item("New Capture", #selector(showBar), key)
         cap.keyEquivalentModifierMask = flags
         m.addItem(cap)
+        var tflags = NSEvent.ModifierFlags()
+        let tkey = MSShortcutMenuKey(MSShortcutFor(.captureText), &tflags)
+        let txt = item("Copy Text from Area", #selector(captureText), tkey)
+        txt.keyEquivalentModifierMask = tflags
+        m.addItem(txt)
         m.addItem(item("Open Recording…", #selector(openRecording)))
         m.addItem(item("Show Captures Folder", #selector(showFolder)))
         m.addItem(.separator())
@@ -289,7 +394,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func hotkey(_ action: MSAction) {
         if recorder?.recording == true {
-            if action == .captureBar || action.rawValue >= MSAction.recordArea.rawValue { stopRecording() }
+            if action == .captureBar || action == .recordArea || action == .recordScreen { stopRecording() }
             return
         }
         switch action {
@@ -299,6 +404,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         case .shotScreen: screenshot(of: .display)
         case .recordArea: record(of: .area)
         case .recordScreen: record(of: .display)
+        case .captureText: captureText()
         @unknown default: break
         }
     }
@@ -311,6 +417,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         if recorder?.recording == true { return }
         if bar == nil {
             bar = floatingPanel(CaptureBar(screenshot: { [weak self] in self?.screenshot(of: self?.mode ?? .display) },
+                                           text: { [weak self] in self?.captureText() },
                                            record: { [weak self] in self?.record(of: self?.mode ?? .display) },
                                            close: { [weak self] in self?.hideBar() }))
         }
@@ -344,6 +451,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func deliver(_ image: CGImage, scale: Double) {
         switch MSPrefAfterScreenshot() {
+        case .preview:
+            showPreview(image, scale: scale)
         case .openEditor:
             EditorWindow.open(EditorModel(image: image, pixelScale: scale))
         case .copy:
@@ -355,6 +464,117 @@ final class AppController: NSObject, NSApplicationDelegate {
             do { try MSStyledPNG(image, scale, MSStyle.savedDefault()).write(to: url, options: .atomic) }
             catch { MSShowError("Couldn't save the screenshot", error) }
         }
+    }
+
+    // ---- Copy text (OCR) ----
+
+    @objc private func captureText() {
+        if recorder?.recording == true { return }
+        bar?.orderOut(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            MSPickTarget(.area) { [weak self] t in
+                guard let self, let t else { return }
+                MSTakeScreenshot(t) { image, error in
+                    guard let image else { MSShowError("Couldn't capture the area", error); return }
+                    let rect = t.globalRect
+                    Task.detached(priority: .userInitiated) {
+                        let text = recognizeText(in: image)
+                        await MainActor.run { self.finishText(text, near: rect) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishText(_ text: String?, near rect: NSRect) {
+        guard let text, !text.isEmpty else {
+            showToast("No text found", symbol: "text.magnifyingglass", near: rect)
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        let lines = text.split(separator: "\n").count
+        showToast(lines == 1 ? "Copied text" : "Copied \(lines) lines", symbol: "checkmark.circle.fill", near: rect)
+    }
+
+    private var toast: FloatingPanel?
+
+    private func showToast(_ message: String, symbol: String, near rect: NSRect) {
+        toast?.orderOut(nil)
+        let p = floatingPanel(Toast(message: message, symbol: symbol))
+        p.ignoresMouseEvents = true
+        placeAtBottom(p, of: screen(containing: rect))
+        p.alphaValue = 0
+        p.orderFrontRegardless()
+        toast = p
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.18; p.animator().alphaValue = 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.25; p.animator().alphaValue = 0 },
+                                                 completionHandler: { p.orderOut(nil) })
+            if self?.toast === p { self?.toast = nil }
+        }
+    }
+
+    // ---- Preview thumbnail ----
+
+    private var preview: FloatingPanel?
+    private var previewTimer: Timer?
+
+    private func showPreview(_ image: CGImage, scale: Double) {
+        dismissPreview(animated: false)
+        let view = ScreenshotPreview(
+            image: image,
+            delete: { [weak self] in self?.dismissPreview() },
+            copy: { [weak self] in
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setData(MSStyledPNG(image, scale, MSStyle.savedDefault()), forType: .png)
+                self?.dismissPreview()
+            },
+            edit: { [weak self] in
+                self?.dismissPreview(animated: false)
+                EditorWindow.open(EditorModel(image: image, pixelScale: scale))
+            },
+            hover: { [weak self] inside in
+                if inside { self?.previewTimer?.invalidate() } else { self?.schedulePreviewDismiss() }
+            })
+        let p = floatingPanel(view)
+        p.isMovableByWindowBackground = false
+        let v = screen(containing: nil).visibleFrame
+        let end = NSPoint(x: v.maxX - p.frame.width, y: v.minY)
+        p.setFrameOrigin(NSPoint(x: end.x + 40, y: end.y))
+        p.alphaValue = 0
+        p.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.25
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            p.animator().setFrameOrigin(end)
+            p.animator().alphaValue = 1
+        }
+        preview = p
+        schedulePreviewDismiss()
+    }
+
+    private func schedulePreviewDismiss() {
+        previewTimer?.invalidate()
+        previewTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismissPreview() }
+        }
+    }
+
+    private func dismissPreview(animated: Bool = true) {
+        previewTimer?.invalidate()
+        previewTimer = nil
+        guard let p = preview else { return }
+        preview = nil
+        guard animated else { p.orderOut(nil); return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            p.animator().setFrameOrigin(NSPoint(x: p.frame.minX + 40, y: p.frame.minY))
+            p.animator().alphaValue = 0
+        }, completionHandler: { p.orderOut(nil) })
     }
 
     private func record(of kind: MSTargetKind) {

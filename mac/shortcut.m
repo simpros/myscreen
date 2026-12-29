@@ -14,6 +14,7 @@ NSString *MSActionTitle(MSAction a) {
         case MSActionShotScreen: return @"Screenshot the entire screen";
         case MSActionRecordArea: return @"Record an area";
         case MSActionRecordScreen: return @"Record the entire screen";
+        case MSActionCaptureText: return @"Copy text from an area";
     }
     return @"";
 }
@@ -25,6 +26,7 @@ MSShortcut MSShortcutFor(MSAction a) {
         return (MSShortcut){(uint32_t)[d[@"code"] unsignedIntValue], (uint32_t)[d[@"mods"] unsignedIntValue]};
     }
     if (a == MSActionCaptureBar) return (MSShortcut){kVK_ANSI_6, cmdKey | shiftKey};
+    if (a == MSActionCaptureText) return (MSShortcut){kVK_ANSI_2, cmdKey | shiftKey};
     return MSShortcutNone;
 }
 

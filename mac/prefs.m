@@ -7,7 +7,7 @@ NSNotificationName const MSSettingsChanged = @"MSSettingsChanged";
 static NSUserDefaults *prefs(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        [NSUserDefaults.standardUserDefaults registerDefaults:@{@"afterScreenshot": @(MSAfterOpenEditor), @"countdown": @3, @"playSound": @YES}];
+        [NSUserDefaults.standardUserDefaults registerDefaults:@{@"afterScreenshot": @(MSAfterPreview), @"countdown": @3, @"playSound": @YES}];
     });
     return NSUserDefaults.standardUserDefaults;
 }

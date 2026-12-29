@@ -15,4 +15,4 @@ xcrun swiftc -emit-library -o build/libMyScreenUI.dylib -module-name MyScreenUI 
     ui/*.swift "$OBJ"/*.o \
     -framework AppKit -framework SwiftUI -framework AVFoundation -framework AVKit -framework Carbon \
     -framework CoreImage -framework CoreMedia -framework CoreVideo -framework QuartzCore \
-    -framework ServiceManagement -framework ScreenCaptureKit -framework UniformTypeIdentifiers
+    -framework ServiceManagement -framework ScreenCaptureKit -framework UniformTypeIdentifiers -framework Vision

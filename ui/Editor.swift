@@ -791,12 +791,22 @@ struct EditorView: View {
     }
 }
 
+/// Answers the Edit menu's Copy (⌘C) when nothing inside the window claims it.
+final class EditorNSWindow: NSWindow {
+    var onCopy: (() -> Void)?
+    @objc func copy(_ sender: Any?) { onCopy?() }
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        item.action == #selector(copy(_:)) ? onCopy != nil : super.validateMenuItem(item)
+    }
+}
+
 @MainActor
 enum EditorWindow {
     static func open(_ m: EditorModel) {
         let host = NSHostingController(rootView: EditorView(m: m))
         host.sceneBridgingOptions = [.toolbars, .title]
-        let w = NSWindow(contentViewController: host)
+        let w = EditorNSWindow(contentViewController: host)
+        w.onCopy = { [weak m] in m?.copy() }
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.toolbarStyle = .unified
         w.isReleasedWhenClosed = false

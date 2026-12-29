@@ -147,6 +147,13 @@ struct ShortcutsPane: View {
                 Text("Skip the capture bar and go straight to a screenshot.")
             }
             Section {
+                row(.captureText)
+            } header: {
+                Text("Text")
+            } footer: {
+                Text("Select an area; the text in it is recognized and copied to the clipboard.")
+            }
+            Section {
                 row(.recordArea); row(.recordScreen)
             } header: {
                 Text("Recording")
@@ -227,13 +234,14 @@ struct ShortcutRecorder: View {
 }
 
 struct ScreenshotsPane: View {
-    @AppStorage("afterScreenshot") private var after = 0
+    @AppStorage("afterScreenshot") private var after = 3
     @State private var reset = false
 
     var body: some View {
         Form {
             Section {
                 Picker(selection: $after) {
+                    Text("Show Preview").tag(3)
                     Text("Open in Editor").tag(0)
                     Text("Copy to Clipboard").tag(1)
                     Text("Save to Folder").tag(2)

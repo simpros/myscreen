@@ -112,7 +112,7 @@ AVAssetExportSession *MSExportMovie(MSRecording *rec, AVAsset *asset, AVAssetTra
 void MSOpenRecordingAsset(MSRecording *rec, void (^done)(AVURLAsset *_Nullable asset, AVAssetTrack *_Nullable track, NSError *_Nullable error));
 
 // ---- Settings (prefs.m). ----
-typedef NS_ENUM(NSInteger, MSAfterScreenshot) { MSAfterOpenEditor, MSAfterCopy, MSAfterSave };
+typedef NS_ENUM(NSInteger, MSAfterScreenshot) { MSAfterOpenEditor, MSAfterCopy, MSAfterSave, MSAfterPreview };
 MSAfterScreenshot MSPrefAfterScreenshot(void);
 NSInteger MSPrefCountdown(void);  // seconds, 0 = off
 BOOL MSPrefPlaySound(void);
@@ -128,8 +128,9 @@ typedef NS_ENUM(NSInteger, MSAction) {
     MSActionShotScreen,
     MSActionRecordArea,
     MSActionRecordScreen,
+    MSActionCaptureText,
 };
-#define MS_ACTION_COUNT 6
+#define MS_ACTION_COUNT 7
 typedef struct { uint32_t keyCode; uint32_t modifiers; } MSShortcut;  // Carbon modifiers; keyCode UINT32_MAX = none
 static const MSShortcut MSShortcutNone = {UINT32_MAX, 0};
 static inline BOOL MSShortcutIsSet(MSShortcut s) { return s.keyCode != UINT32_MAX; }
