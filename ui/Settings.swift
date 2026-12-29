@@ -18,10 +18,20 @@ enum Pane: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: "gearshape.fill"
-        case .shortcuts: "keyboard.fill"
-        case .screenshots: "camera.viewfinder"
-        case .recording: "record.circle.fill"
-        case .about: "info.circle.fill"
+        case .shortcuts: "command"
+        case .screenshots: "camera.fill"
+        case .recording: "video.fill"
+        case .about: "info"
+        }
+    }
+    /// Optical size of the glyph inside the tile: wide glyphs need less height to look as big.
+    var glyph: CGSize {
+        switch self {
+        case .general: CGSize(width: 13, height: 13)
+        case .shortcuts: CGSize(width: 11, height: 11)
+        case .screenshots: CGSize(width: 13, height: 11)
+        case .recording: CGSize(width: 14, height: 10)
+        case .about: CGSize(width: 6, height: 12)
         }
     }
     var color: Color {
@@ -39,11 +49,16 @@ enum Pane: String, CaseIterable, Identifiable {
 struct PaneIcon: View {
     let pane: Pane
     var body: some View {
+        // Fit the glyph to a fixed box and center it geometrically, not on the text baseline.
         Image(systemName: pane.symbol)
-            .font(.system(size: 11, weight: .semibold))
+            .resizable()
+            .fontWeight(.semibold)
+            .aspectRatio(contentMode: .fit)
+            .frame(width: pane.glyph.width, height: pane.glyph.height)
             .foregroundStyle(.white)
             .frame(width: 20, height: 20)
             .background(pane.color.gradient, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .fixedSize()
     }
 }
 
@@ -309,7 +324,7 @@ enum SettingsWindow {
     private static weak var window: NSWindow?
 
     static func show() {
-        if let window { window.makeKeyAndOrderFront(nil); NSApp.activate(); return }
+        if let window { AppController.shared.bringForward(window); return }
         let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
         w.title = "Settings"
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]

@@ -294,8 +294,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
         }
         updatePolicy()
+        bringForward(window)
+    }
+
+    /// Make `window` key in an active app. Without this the window draws inactive: switches that
+    /// are on show gray, not the accent color. Opened from the menu bar or a hotkey, another app is
+    /// frontmost and won't yield to the cooperative `activate()`, and right after an accessory →
+    /// regular policy switch activation only sticks on the next run loop turn.
+    func bringForward(_ window: NSWindow) {
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     private func updatePolicy() {
