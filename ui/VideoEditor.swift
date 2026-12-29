@@ -787,7 +787,12 @@ struct PlayerLayerView: NSViewRepresentable {
         v.wantsLayer = true
         return v
     }
-    func updateNSView(_ v: NSView, context: Context) { (v.layer as? AVPlayerLayer)?.player = player }
+    // Only on a real change: this runs on every playhead tick (30 Hz), and re-setting even the same player
+    // re-attaches the layer's video pipeline.
+    func updateNSView(_ v: NSView, context: Context) {
+        guard let l = v.layer as? AVPlayerLayer, l.player !== player else { return }
+        l.player = player
+    }
 }
 
 // ---- Inspector ----
