@@ -11,21 +11,37 @@ pub fn plan_frame_count(duration: f64, fps: f64) -> u64 {
     myscreen.plan.frame_count(myscreen.plan.Options { duration, fps })
 }
 
-/// settings: duration, fps, zoom, auto_zoom (0/1), smooth_cursor (0/1), [camera_speed, hold].
+/// settings: duration, fps, zoom, auto_zoom (0/1), smooth_cursor (0/1), [camera_speed, hold,
+/// type_zoom (0/1), hide_idle_cursor (0/1), idle_cursor_seconds]. Frames: see plan.blood.
 @export("ms_plan")
 pub fn plan(events: [f64], settings: [f64], mut out: [f64]) -> i32 {
     if settings.len() < 5 { return 1 }
-    let o = myscreen.plan.Options {
-        duration: settings[0]
-        fps: settings[1]
-        zoom: settings[2]
-        auto_zoom: settings[3] > 0.5
-        smooth_cursor: settings[4] > 0.5
-        camera_speed: if settings.len() > 5 { settings[5] } else { 5.0 }
-        hold: if settings.len() > 6 { settings[6] } else { 1.6 }
-    }
-    myscreen.plan.plan(events, o, mut out)
+    myscreen.plan.plan(events, myscreen.plan.options_from(settings), mut out)
     0
+}
+
+/// The auto zoom segments (stride 5: start, end, zoom, fx = -1, fy = -1); returns how many were written.
+@export("ms_plan_segments")
+pub fn plan_segments(events: [f64], settings: [f64], mut out: [f64]) -> u64 {
+    if settings.len() < 5 { return 0 }
+    let segs = myscreen.plan.auto_segments(events, myscreen.plan.options_from(settings))
+    myscreen.plan.write_segments(segs.view_of(), mut out)
+}
+
+/// Like ms_plan, but zooms on `segments` (stride 5; fx < 0 follows clicks/caret) instead of the auto ones.
+@export("ms_plan_with")
+pub fn plan_with(events: [f64], settings: [f64], segments: [f64], mut out: [f64]) -> i32 {
+    if settings.len() < 5 { return 1 }
+    let segs = myscreen.plan.read_segments(segments)
+    myscreen.plan.plan_with(events, myscreen.plan.options_from(settings), segs.view_of(), mut out)
+    0
+}
+
+/// Still stretches (stride 2: start, end) at least `min_seconds` long; returns how many were written.
+@export("ms_idle_ranges")
+pub fn idle_ranges(events: [f64], duration: f64, min_seconds: f64, mut out: [f64]) -> u64 {
+    let ranges = myscreen.plan.idle_ranges(events, duration, min_seconds)
+    myscreen.plan.write_ranges(ranges.view_of(), mut out)
 }
 
 /// out: out_w, out_h, x, y, w, h.

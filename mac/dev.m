@@ -126,6 +126,10 @@ int32_t ms_dev_selftest_impl(const uint8_t *dir_bytes, size_t len) {
             double e[4] = {t, x, y, 0};
             if (i == 90 || i == 150 || i == 330) e[3] = 1;  // clicks at 1.5s, 2.5s, 5.5s
             [ev appendBytes:e length:sizeof e];
+            if (i >= 400 && i <= 440 && i % 8 == 0) {  // typing from 6.7s, caret creeping along a line
+                double k[4] = {t, 0.6 + (i - 400) * 0.001, 0.3, 2};
+                [ev appendBytes:k length:sizeof k];
+            }
         }
         MSRecording *rec = [MSRecording new];
         rec.movieURL = movie;
@@ -146,6 +150,12 @@ int32_t ms_dev_selftest_impl(const uint8_t *dir_bytes, size_t len) {
         double max_zoom = 1;
         for (NSUInteger i = 0; i < n; i++) max_zoom = fmax(max_zoom, f[i * MS_FRAME_STRIDE + 2]);
         printf("plan: %lu frames, max zoom %.2f\n", (unsigned long)n, max_zoom);
+        NSData *segs = MSAutoSegments(loaded, style, CMTimeGetSeconds(asset.duration));
+        NSData *with = MSPlanFramesWith(loaded, style, CMTimeGetSeconds(asset.duration), segs);
+        NSData *idle = MSIdleRanges(loaded, CMTimeGetSeconds(asset.duration), 1.0);
+        printf("segments: %lu, idle ranges: %lu\n", (unsigned long)(segs.length / (MS_SEGMENT_STRIDE * sizeof(double))),
+               (unsigned long)(idle.length / (2 * sizeof(double))));
+        if (![with isEqualToData:frames]) return 7;
 
         NSURL *mp4 = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"export.mp4"]];
         [NSFileManager.defaultManager removeItemAtURL:mp4 error:nil];

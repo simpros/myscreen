@@ -15,11 +15,20 @@ NS_ASSUME_NONNULL_BEGIN
 uint64_t MSCorePlanFrameCount(double duration, double fps);
 int32_t MSCorePlan(const double *events, size_t n_events, const double *settings, size_t n_settings,
                    double *out, size_t n_out);
+uint64_t MSCorePlanSegments(const double *events, size_t n_events, const double *settings, size_t n_settings,
+                           double *out, size_t n_out);
+int32_t MSCorePlanWith(const double *events, size_t n_events, const double *settings, size_t n_settings,
+                       const double *segments, size_t n_segments, double *out, size_t n_out);
+uint64_t MSCoreIdleRanges(const double *events, size_t n_events, double duration, double min_seconds,
+                          double *out, size_t n_out);
 int32_t MSCoreLayout(double src_w, double src_h, double padding, double aspect, double out_w,
                      double *out, size_t n_out);
 
 #define MS_EVENT_STRIDE 4
-#define MS_FRAME_STRIDE 6
+// Frame: cam_x, cam_y, zoom, cur_x, cur_y, click_pulse, cursor_alpha, motion (viewport widths/s).
+#define MS_FRAME_STRIDE 8
+// Zoom segment: start, end, zoom, fx, fy (fx < 0: follow clicks/caret; else pinned focus, normalized).
+#define MS_SEGMENT_STRIDE 5
 #define MS_FPS 60.0
 
 // ---- Style: everything the inspector edits. ----
@@ -31,11 +40,13 @@ int32_t MSCoreLayout(double src_w, double src_h, double padding, double aspect, 
 @property double shadow;          // 0..1
 @property double aspect;          // width/height, 0 = auto
 @property BOOL autoZoom;
+@property BOOL typeZoom;          // zoom toward the caret while typing
 @property double zoom;            // 1.2..3
 @property double cameraSpeed;     // spring stiffness, 1.5..14
 @property double hold;            // seconds zoomed after the last click
 @property BOOL smoothCursor;
 @property BOOL showCursor;
+@property BOOL hideIdleCursor;    // fade the cursor out when it rests and while typing
 @property double cursorScale;     // 0.5..3
 @property BOOL ripple;
 /// The style new captures start with (saved in user defaults).
@@ -67,6 +78,12 @@ MSLayout MSComputeLayout(CGSize src, MSStyle *style, double out_w);
 CIImage *MSRender(CIImage *src, MSStyle *style, MSLayout layout, const double *frame, double pixel_scale);
 /// The plan for a recording (MS_FRAME_STRIDE doubles per frame at MS_FPS).
 NSData *MSPlanFrames(MSRecording *rec, MSStyle *style, double duration);
+/// The auto zoom segments (MS_SEGMENT_STRIDE doubles each, fx = -1).
+NSData *MSAutoSegments(MSRecording *rec, MSStyle *style, double duration);
+/// The plan zooming on `segments` (MS_SEGMENT_STRIDE doubles each); nil = the auto segments.
+NSData *MSPlanFramesWith(MSRecording *rec, MSStyle *style, double duration, NSData *_Nullable segments);
+/// Still stretches worth speeding up: doubles, stride 2 (start, end).
+NSData *MSIdleRanges(MSRecording *rec, double duration, double min_seconds);
 AVVideoComposition *MSMakeComposition(AVAsset *asset, AVAssetTrack *track, MSRecording *rec,
                                       MSStyle *style, double out_w);
 CIContext *MSSharedContext(void);

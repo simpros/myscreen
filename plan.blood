@@ -1,14 +1,20 @@
 namespace myscreen.plan
 
-// The camera planner: turns recorded cursor events into a per-frame camera track.
+// The camera planner: turns recorded cursor and key events into a per-frame camera track.
 //
 // Wire format (flat f64 so the native side can pass plain C arrays):
-//   events, stride EVENT_STRIDE: t (seconds), x, y (0..1, top-left origin), kind (0 move, 1 click)
+//   events, stride EVENT_STRIDE: t (seconds), x, y (0..1, top-left origin), kind:
+//     0 cursor sample, 1 click, 2 key press with the caret at x, y, 3 key press (x, y = cursor)
 //   frames, stride FRAME_STRIDE: cam_x, cam_y (viewport center, 0..1), zoom (>= 1),
-//                                cur_x, cur_y (0..1), click (0..1 pulse)
+//                                cur_x, cur_y (0..1), click (0..1 pulse), cursor_alpha (0..1),
+//                                motion (camera speed, about viewport widths per second)
+//   segments, stride SEGMENT_STRIDE: start, end, zoom, fx, fy (fx < 0: follow clicks/caret)
+//   settings: duration, fps, zoom, auto_zoom, smooth_cursor, [camera_speed, hold, type_zoom,
+//             hide_idle_cursor, idle_cursor_seconds] (append-only; missing ones take defaults)
 
 pub const EVENT_STRIDE: u64 = 4
-pub const FRAME_STRIDE: u64 = 6
+pub const FRAME_STRIDE: u64 = 8
+pub const SEGMENT_STRIDE: u64 = 5
 
 /// How the planner should move the camera.
 @derive(Copy)
@@ -22,16 +28,32 @@ pub struct Options {
     camera_speed: f64 = 5.0
     /// Seconds the camera stays zoomed after the last click.
     hold: f64 = 1.6
+    /// Typing (with a known caret) zooms like clicks do, toward the caret.
+    type_zoom: bool = true
+    /// Fade the cursor out when it rests and while typing.
+    hide_idle_cursor: bool = true
+    idle_cursor_seconds: f64 = 2.0
 }
 
-/// A stretch of time the camera spends zoomed in.
+/// A stretch of time the camera spends zoomed in, toward `fx, fy` (normalized) or, when `fx < 0`,
+/// toward the clicks and the caret.
 @derive(Copy)
 pub struct Segment {
     start: f64
     end: f64
+    zoom: f64 = 1.8
+    fx: f64 = -1.0
+    fy: f64 = -1.0
 }
 
-// Clicks closer than this stay in one zoom segment.
+/// A span of time, in seconds.
+@derive(Copy)
+pub struct Range {
+    start: f64
+    end: f64
+}
+
+// Clicks (and keystrokes) closer than this stay in one zoom segment.
 priv const CLICK_GAP: f64 = 3.0
 // Segments closer than this merge, so the camera never bounces out and straight back in.
 priv const MERGE_GAP: f64 = 1.2
@@ -41,16 +63,49 @@ priv const PULSE_SECONDS: f64 = 0.4
 // How far a zoomed view moves its focus toward the middle of the frame (0 keeps the focus where it
 // sits on screen, 1 centers it). In between keeps context around clicks near the edges.
 priv const CENTERING: f64 = 0.6
-// The cursor may wander this fraction of the viewport (from its center) before the camera follows.
+// The cursor (or caret) may wander this fraction of the viewport (from its center) before the camera follows.
 priv const SAFE: f64 = 0.35
 // Pans longer than half a viewport pull the zoom back so the move reads as "out, across, in";
 // shorter ones (following the cursor) keep the zoom steady.
 priv const PAN_DIP: f64 = 2.0
 // Zooming out is gentler than zooming in.
 priv const OUT_EASE: f64 = 0.7
+// The cursor has moved once it gets this far (normalized) from where it last rested.
+priv const MOVE_EPS: f64 = 0.003
+// The cursor fades out slowly and comes back quickly (seconds for a full fade).
+priv const FADE_OUT: f64 = 0.45
+priv const FADE_IN: f64 = 0.12
+// Below this the camera counts as still.
+priv const MOTION_EPS: f64 = 0.0001
+// Idle ranges: cursor moves smaller than this don't break the stillness, and each range starts and
+// ends this far inside it.
+priv const IDLE_MOVE: f64 = 0.01
+priv const IDLE_INSET: f64 = 0.4
+priv const NEVER: f64 = -1000000000.0
 
 /// Seconds the camera starts moving before a click so it has (almost) settled when the click lands.
 pub fn lead_time(camera_speed: f64) -> f64 { std.f64.clamp(4.0 / camera_speed, 0.3, 1.5) }
+
+priv fn setting(settings: [f64], i: u64, fallback: f64) -> f64 {
+    if settings.len() > i { settings[i] } else { fallback }
+}
+
+/// Options from the settings array (at least 5 values; the rest default).
+pub fn options_from(settings: [f64]) -> Options {
+    let d = Options { duration: 0.0, fps: 0.0 }
+    Options {
+        duration: setting(settings, 0, 0.0)
+        fps: setting(settings, 1, 0.0)
+        zoom: setting(settings, 2, d.zoom)
+        auto_zoom: setting(settings, 3, 1.0) > 0.5
+        smooth_cursor: setting(settings, 4, 1.0) > 0.5
+        camera_speed: setting(settings, 5, d.camera_speed)
+        hold: setting(settings, 6, d.hold)
+        type_zoom: setting(settings, 7, 1.0) > 0.5
+        hide_idle_cursor: setting(settings, 8, 1.0) > 0.5
+        idle_cursor_seconds: setting(settings, 9, d.idle_cursor_seconds)
+    }
+}
 
 @derive(Copy)
 priv struct Spring {
@@ -71,48 +126,113 @@ priv fn event_count(events: [f64]) -> u64 { events.len() / EVENT_STRIDE }
 priv fn ev_t(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE] }
 priv fn ev_x(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE + 1] }
 priv fn ev_y(events: [f64], i: u64) -> f64 { events[i * EVENT_STRIDE + 2] }
-priv fn ev_click(events: [f64], i: u64) -> bool { events[i * EVENT_STRIDE + 3] > 0.5 }
+priv fn ev_kind(events: [f64], i: u64) -> u64 { std.f64.clamp(events[i * EVENT_STRIDE + 3] + 0.5, 0.0, 9.0).to_u64() }
+priv fn ev_click(events: [f64], i: u64) -> bool { ev_kind(events, i) == 1 }
+priv fn ev_caret(events: [f64], i: u64) -> bool { ev_kind(events, i) == 2 }
+priv fn ev_key(events: [f64], i: u64) -> bool { ev_kind(events, i) >= 2 }
 
-/// Group clicks into zoom segments. Events must be sorted by time.
+/// Events the camera zooms toward: clicks, and keystrokes with a caret when `typing`.
+priv fn is_focus(events: [f64], i: u64, typing: bool) -> bool {
+    ev_click(events, i) || (typing && ev_caret(events, i))
+}
+
+/// Group clicks (only) into zoom segments; `auto_segments` is what the planner uses. Events must be sorted by time.
 /// `hold`: seconds the camera stays zoomed after the last click of a group; `lead`: seconds before the first.
-pub fn segments(events: [f64], duration: f64, hold: f64, lead: f64) -> Vec<Segment> {
+priv fn segments(events: [f64], duration: f64, hold: f64, lead: f64) -> Vec<Segment> {
+    group(events, duration, hold, lead, false, Segment { start: 0.0, end: 0.0 }.zoom)
+}
+
+/// The zoom segments the planner uses by default: clicks, and typing bursts when `o.type_zoom`.
+pub fn auto_segments(events: [f64], o: Options) -> Vec<Segment> {
+    if !o.auto_zoom { return [] }
+    let lead = lead_time(std.f64.clamp(o.camera_speed, 0.5, 30.0))
+    group(events, o.duration, std.f64.max(o.hold, 0.0), lead, o.type_zoom, std.f64.max(o.zoom, 1.0))
+}
+
+// A typing burst is a run of keystrokes less than CLICK_GAP apart, so it lands in one segment.
+priv fn group(events: [f64], duration: f64, hold: f64, lead: f64, typing: bool, zoom: f64) -> Vec<Segment> {
     let out: Vec<Segment> = []
     let open = false
     let start = 0.0
     let last = 0.0
     for i in 0..event_count(events) {
-        if !ev_click(events, i) { continue }
+        if !is_focus(events, i, typing) { continue }
         let t = ev_t(events, i)
         if open && t - last <= CLICK_GAP {
             last = t
             continue
         }
-        if open { push_segment(mut out, start, last + hold) }
+        if open { push_segment(mut out, start, last + hold, zoom) }
         open = true
         start = std.f64.max(0.0, t - lead)
         last = t
     }
-    if open { push_segment(mut out, start, last + hold) }
+    if open { push_segment(mut out, start, last + hold, zoom) }
     for i in 0..out.len() {
         if out[i].end > duration { out[i].end = std.f64.max(out[i].start, duration) }
     }
     out
 }
 
-priv fn push_segment(mut out: Vec<Segment>, start: f64, end: f64) {
+priv fn push_segment(mut out: Vec<Segment>, start: f64, end: f64, zoom: f64) {
     let n = out.len()
     if n > 0 && start - out[n - 1].end <= MERGE_GAP {
         out[n - 1].end = end
         return
     }
-    out.push(Segment { start, end })
+    out.push(Segment { start, end, zoom })
 }
 
-priv fn in_segment(segs: [Segment], t: f64) -> bool {
-    for s in segs {
-        if t >= s.start && t <= s.end { return true }
+/// Write segments as flat doubles (stride SEGMENT_STRIDE); returns how many fit in `out`.
+pub fn write_segments(segs: [Segment], mut out: [f64]) -> u64 {
+    let n = std.num.min(segs.len(), out.len() / SEGMENT_STRIDE)
+    for i in 0..n {
+        let b = i * SEGMENT_STRIDE
+        out[b] = segs[i].start
+        out[b + 1] = segs[i].end
+        out[b + 2] = segs[i].zoom
+        out[b + 3] = segs[i].fx
+        out[b + 4] = segs[i].fy
     }
-    false
+    n
+}
+
+/// Segments from flat doubles (stride SEGMENT_STRIDE).
+pub fn read_segments(flat: [f64]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for i in 0..flat.len() / SEGMENT_STRIDE {
+        let b = i * SEGMENT_STRIDE
+        out.push(Segment { start: flat[b], end: flat[b + 1], zoom: flat[b + 2], fx: flat[b + 3], fy: flat[b + 4] })
+    }
+    out
+}
+
+/// Write ranges as flat doubles (stride 2); returns how many fit in `out`.
+pub fn write_ranges(ranges: [Range], mut out: [f64]) -> u64 {
+    let n = std.num.min(ranges.len(), out.len() / 2)
+    for i in 0..n {
+        out[i * 2] = ranges[i].start
+        out[i * 2 + 1] = ranges[i].end
+    }
+    n
+}
+
+/// The segment covering `t` (the first one, if several do), or segs.len().
+priv fn segment_at(segs: [Segment], t: f64) -> u64 {
+    for i in 0..segs.len() {
+        if t >= segs[i].start && t <= segs[i].end { return i }
+    }
+    segs.len()
+}
+
+/// The events that say where the cursor is (a caret keystroke's x, y is the caret, not the cursor).
+priv fn cursor_track(events: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..event_count(events) {
+        if ev_caret(events, i) { continue }
+        for k in 0..EVENT_STRIDE { out.push(events[i * EVENT_STRIDE + k]) }
+    }
+    out
 }
 
 /// Where the cursor was at time `t`, interpolating between events; `cursor` carries the search position.
@@ -127,19 +247,6 @@ priv fn cursor_at(events: [f64], t: f64, mut cursor: u64) -> (f64, f64) {
     let t1 = ev_t(events, i + 1)
     let a = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 }
     (std.f64.lerp(ev_x(events, i), ev_x(events, i + 1), a), std.f64.lerp(ev_y(events, i), ev_y(events, i + 1), a))
-}
-
-/// A 1 -> 0 pulse after each click, for the click ripple.
-priv fn pulse_at(events: [f64], t: f64) -> f64 {
-    let best = 0.0
-    for i in 0..event_count(events) {
-        let et = ev_t(events, i)
-        if et > t { break }
-        if ev_click(events, i) {
-            best = std.f64.max(best, 1.0 - (t - et) / PULSE_SECONDS)
-        }
-    }
-    best
 }
 
 /// Keep a viewport of size 1/zoom centered on `c` inside the frame.
@@ -161,14 +268,14 @@ pub fn view_center(f: f64, zoom: f64, p: f64) -> f64 {
     clamp_center(f + (0.5 - f) * (1.0 - CENTERING * p) / z, z)
 }
 
-/// Index of the click the camera should be heading for at `t`: the latest click whose lead has
-/// started, or else the next one. `clicks` holds event indices of clicks. Returns clicks.len() if none.
-priv fn focus_click(events: [f64], clicks: [u64], t: f64, lead: f64) -> u64 {
-    let n = clicks.len()
+/// Index (into `focus`) of the event the camera should be heading for at `t`: the latest one whose
+/// lead has started, or else the next one. `focus` holds event indices. Returns focus.len() if none.
+priv fn focus_at(events: [f64], focus: [u64], t: f64, lead: f64) -> u64 {
+    let n = focus.len()
     if n == 0 { return 0 }
     let best = n
     for j in 0..n {
-        if ev_t(events, clicks[j]) - lead <= t { best = j } else {
+        if ev_t(events, focus[j]) - lead <= t { best = j } else {
             if best == n { best = j }
             break
         }
@@ -176,63 +283,114 @@ priv fn focus_click(events: [f64], clicks: [u64], t: f64, lead: f64) -> u64 {
     best
 }
 
-/// Fill `out` (frame_count(o) * FRAME_STRIDE values) with the camera track.
+/// Whether `x, y` is outside the dead zone of a view centered on `vx, vy`.
+priv fn outside(x: f64, y: f64, vx: f64, vy: f64, reach: f64) -> bool {
+    std.f64.abs(x - vx) > reach || std.f64.abs(y - vy) > reach
+}
+
+/// Fill `out` (frame_count(o) * FRAME_STRIDE values) with the camera track, zooming on the auto segments.
 pub fn plan(events: [f64], o: Options, mut out: [f64]) {
+    let segs = auto_segments(events, o)
+    plan_with(events, o, segs.view_of(), mut out)
+}
+
+/// Like `plan`, but zooms on `segs` (each with its own zoom and focus) instead of the auto segments.
+pub fn plan_with(events: [f64], o: Options, segs: [Segment], mut out: [f64]) {
     let frames = frame_count(o)
     let omega = std.f64.clamp(o.camera_speed, 0.5, 30.0)
     let lead = lead_time(omega)
-    let max_zoom = std.f64.max(o.zoom, 1.0)
-    let segs = if o.auto_zoom { segments(events, o.duration, std.f64.max(o.hold, 0.0), lead) } else { [] }
-    let clicks: Vec<u64> = []
+    let focus: Vec<u64> = []
     for i in 0..event_count(events) {
-        if ev_click(events, i) { clicks.push(i) }
+        if is_focus(events, i, o.type_zoom) { focus.push(i) }
     }
+    let none = focus.len()
+    let track = cursor_track(events)
     let dt = 1.0 / o.fps
-    let start = cursor_at(events, 0.0, mut 0)
+    let start = cursor_at(track.view_of(), 0.0, mut 0)
+    // The zoom of the current (or last) segment: what zooming in and out is measured against.
+    let seg_zoom = if segs.len() > 0 { std.f64.max(segs[0].zoom, 1.0) } else { std.f64.max(o.zoom, 1.0) }
     // The camera is a focus point plus a zoom (springed in log space, so in and out feel even).
     let fx = Spring { x: 0.5, v: 0.0 }
     let fy = Spring { x: 0.5, v: 0.0 }
     let lz = Spring { x: 0.0, v: 0.0 }
     let goal_x = 0.5
     let goal_y = 0.5
-    let goal_click = clicks.len()
+    let goal_focus = none
     let px = Spring { x: start.0, v: 0.0 }
     let py = Spring { x: start.1, v: 0.0 }
     let search: u64 = 0
+    // Activity, for hiding the cursor: where it last rested, when it last moved, clicked, typed.
+    let rest_x = start.0
+    let rest_y = start.1
+    let last_move = 0.0
+    let last_click = NEVER
+    let last_key = NEVER
+    let scan: u64 = 0
+    let shown: f64 = 1.0
+    let prev_cx = 0.5
+    let prev_cy = 0.5
+    let prev_lz = 0.0
     for f in 0..frames {
         if (f + 1) * FRAME_STRIDE > out.len() { break }
         let t = f.to_f64() * dt
-        let raw = cursor_at(events, t, mut search)
+        while scan < event_count(events) && ev_t(events, scan) <= t {
+            if ev_click(events, scan) { last_click = ev_t(events, scan) }
+            if ev_key(events, scan) { last_key = ev_t(events, scan) }
+            scan += 1
+        }
+        let raw = cursor_at(track.view_of(), t, mut search)
+        if std.f64.abs(raw.0 - rest_x) > MOVE_EPS || std.f64.abs(raw.1 - rest_y) > MOVE_EPS {
+            rest_x = raw.0
+            rest_y = raw.1
+            last_move = t
+        }
         if f > 0 {
             px = px.step(raw.0, CURSOR_OMEGA, dt)
             py = py.step(raw.1, CURSOR_OMEGA, dt)
         }
         let cur_x = if o.smooth_cursor { px.x } else { raw.0 }
         let cur_y = if o.smooth_cursor { py.x } else { raw.1 }
-        let zoomed = in_segment(segs.view_of(), t)
+        let si = segment_at(segs, t)
+        let zoomed = si < segs.len()
         if zoomed {
-            // Head for the click that's coming (or just happened), looking ahead by the lead time.
-            let c = focus_click(events, clicks.view_of(), t, lead)
-            if c < clicks.len() && c != goal_click {
-                goal_click = c
-                goal_x = ev_x(events, clicks[c])
-                goal_y = ev_y(events, clicks[c])
+            let s = segs[si]
+            seg_zoom = std.f64.max(s.zoom, 1.0)
+            if s.fx >= 0.0 && s.fy >= 0.0 {
+                goal_x = s.fx
+                goal_y = s.fy
+                goal_focus = none
             } else {
-                // Between clicks, follow the cursor only once it leaves the middle of the view.
-                let vx = view_center(goal_x, max_zoom, 1.0)
-                let vy = view_center(goal_y, max_zoom, 1.0)
-                let reach = SAFE / max_zoom
-                if std.f64.abs(cur_x - vx) > reach || std.f64.abs(cur_y - vy) > reach {
-                    goal_x = cur_x
-                    goal_y = cur_y
+                let vx = view_center(goal_x, seg_zoom, 1.0)
+                let vy = view_center(goal_y, seg_zoom, 1.0)
+                let reach = SAFE / seg_zoom
+                // Head for the click or keystroke that's coming (or just happened), looking ahead by the lead time.
+                let c = focus_at(events, focus.view_of(), t, lead)
+                if c < none && c != goal_focus {
+                    let e = focus[c]
+                    // Keystrokes re-aim only once the caret leaves the middle of the view, so typing
+                    // doesn't nudge the camera on every key.
+                    let keep = ev_caret(events, e) && goal_focus < none && !outside(ev_x(events, e), ev_y(events, e), vx, vy, reach)
+                    goal_focus = c
+                    if !keep {
+                        goal_x = ev_x(events, e)
+                        goal_y = ev_y(events, e)
+                    }
+                } else {
+                    // Between clicks, follow the cursor only once it leaves the middle of the view;
+                    // while typing, only if it moved since the keystroke.
+                    let typing = c < none && ev_caret(events, focus[c]) && last_move < ev_t(events, focus[c])
+                    if !typing && outside(cur_x, cur_y, vx, vy, reach) {
+                        goal_x = cur_x
+                        goal_y = cur_y
+                    }
                 }
             }
         }
         // A far pan pulls the zoom back while it travels.
         let dx = goal_x - fx.x
         let dy = goal_y - fy.x
-        let far = std.f64.max(0.0, std.f64.sqrt(dx * dx + dy * dy) - 0.5 / max_zoom)
-        let target_zoom = if zoomed { std.f64.max(1.0, max_zoom / (1.0 + PAN_DIP * far)) } else { 1.0 }
+        let far = std.f64.max(0.0, std.f64.sqrt(dx * dx + dy * dy) - 0.5 / seg_zoom)
+        let target_zoom = if zoomed { std.f64.max(1.0, seg_zoom / (1.0 + PAN_DIP * far)) } else { 1.0 }
         let target_lz = std.f64.ln(target_zoom)
         if f > 0 {
             let zo = if target_lz < lz.x { omega * OUT_EASE } else { omega }
@@ -246,13 +404,70 @@ pub fn plan(events: [f64], o: Options, mut out: [f64]) {
             fx = Spring { x: goal_x, v: 0.0 }
             fy = Spring { x: goal_y, v: 0.0 }
         }
-        let p = if max_zoom > 1.0001 { std.f64.clamp(std.f64.ln(zoom) / std.f64.ln(max_zoom), 0.0, 1.0) } else { 0.0 }
+        let p = if seg_zoom > 1.0001 { std.f64.clamp(std.f64.ln(zoom) / std.f64.ln(seg_zoom), 0.0, 1.0) } else { 0.0 }
+        let cx = view_center(fx.x, zoom, p)
+        let cy = view_center(fy.x, zoom, p)
+        // The cursor hides after resting a while, and while typing until it moves again.
+        let active = std.f64.max(last_move, last_click)
+        let hidden = o.hide_idle_cursor && (last_key > active || t - active > o.idle_cursor_seconds)
+        if f == 0 {
+            shown = if hidden { 0.0 } else { 1.0 }
+        } else if hidden {
+            shown = std.f64.max(0.0, shown - dt / FADE_OUT)
+        } else {
+            shown = std.f64.min(1.0, shown + dt / FADE_IN)
+        }
+        // Viewport widths per second: the pan, scaled by the zoom, plus the zoom rate.
+        let ln_zoom = std.f64.ln(zoom)
+        let pan = std.f64.sqrt((cx - prev_cx) * (cx - prev_cx) + (cy - prev_cy) * (cy - prev_cy))
+        let motion = if f == 0 { 0.0 } else { (pan * zoom + std.f64.abs(ln_zoom - prev_lz)) / dt }
+        prev_cx = cx
+        prev_cy = cy
+        prev_lz = ln_zoom
         let base = f * FRAME_STRIDE
-        out[base] = view_center(fx.x, zoom, p)
-        out[base + 1] = view_center(fy.x, zoom, p)
+        out[base] = cx
+        out[base + 1] = cy
         out[base + 2] = zoom
         out[base + 3] = std.f64.clamp(cur_x, 0.0, 1.0)
         out[base + 4] = std.f64.clamp(cur_y, 0.0, 1.0)
-        out[base + 5] = pulse_at(events, t)
+        out[base + 5] = std.f64.max(0.0, 1.0 - (t - last_click) / PULSE_SECONDS)
+        out[base + 6] = shown * shown * (3.0 - 2.0 * shown)
+        out[base + 7] = if motion < MOTION_EPS { 0.0 } else { motion }
+    }
+}
+
+/// Stretches with no clicks or keys and almost no cursor movement, at least `min_seconds` long
+/// (before trimming), each trimmed IDLE_INSET at both ends so a speed-up starts and ends inside the stillness.
+pub fn idle_ranges(events: [f64], duration: f64, min_seconds: f64) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let quiet = 0.0
+    let rest_x = 0.0
+    let rest_y = 0.0
+    let rested = false
+    for i in 0..event_count(events) {
+        let t = std.f64.min(ev_t(events, i), duration)
+        let busy = ev_kind(events, i) != 0
+        if !ev_caret(events, i) {
+            let x = ev_x(events, i)
+            let y = ev_y(events, i)
+            if !rested || std.f64.abs(x - rest_x) > IDLE_MOVE || std.f64.abs(y - rest_y) > IDLE_MOVE {
+                busy = busy || rested
+                rested = true
+                rest_x = x
+                rest_y = y
+            }
+        }
+        if busy {
+            push_idle(mut out, quiet, t, min_seconds)
+            quiet = t
+        }
+    }
+    push_idle(mut out, quiet, duration, min_seconds)
+    out
+}
+
+priv fn push_idle(mut out: Vec<Range>, a: f64, b: f64, min_seconds: f64) {
+    if b - a >= min_seconds && b - a > 2.0 * IDLE_INSET {
+        out.push(Range { start: a + IDLE_INSET, end: b - IDLE_INSET })
     }
 }

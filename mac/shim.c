@@ -43,6 +43,10 @@ int32_t ms_dev_selftest(const uint8_t *dir, size_t len) {
 // linker from dropping them from the executable.
 extern uint64_t ms_plan_frame_count(double, double);
 extern int32_t ms_plan(const double *, size_t, const double *, size_t, double *, size_t);
+extern uint64_t ms_plan_segments(const double *, size_t, const double *, size_t, double *, size_t);
+extern int32_t ms_plan_with(const double *, size_t, const double *, size_t, const double *, size_t, double *, size_t);
+extern uint64_t ms_idle_ranges(const double *, size_t, double, double, double *, size_t);
 extern int32_t ms_layout(double, double, double, double, double, double *, size_t);
 __attribute__((used)) static const void *const keep_blood_exports[] = {
-    (const void *)ms_plan_frame_count, (const void *)ms_plan, (const void *)ms_layout};
+    (const void *)ms_plan_frame_count, (const void *)ms_plan, (const void *)ms_plan_segments,
+    (const void *)ms_plan_with, (const void *)ms_idle_ranges, (const void *)ms_layout};

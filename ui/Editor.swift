@@ -605,6 +605,7 @@ struct Inspector: View {
             if m.isVideo {
                 Section {
                     Toggle("Auto zoom", isOn: m.bind(\.autoZoom))
+                    Toggle("Zoom while typing", isOn: m.bind(\.typeZoom))
                     Slider(value: m.bind(\.zoom), in: 1.2...3) { Text("Zoom") }
                     Slider(value: m.bind(\.cameraSpeed), in: 1.5...14) { Text("Zoom speed") }
                     Slider(value: m.bind(\.hold), in: 0.3...5) {
@@ -619,6 +620,7 @@ struct Inspector: View {
                 Section("Cursor") {
                     Toggle("Show cursor", isOn: m.bind(\.showCursor))
                     Toggle("Smooth movement", isOn: m.bind(\.smoothCursor))
+                    Toggle("Hide when idle", isOn: m.bind(\.hideIdleCursor))
                     Toggle("Click ripple", isOn: m.bind(\.ripple))
                     Slider(value: m.bind(\.cursorScale), in: 0.6...3) { Text("Size") }
                 }

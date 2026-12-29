@@ -53,9 +53,9 @@ The app icon is an Icon Composer document, `assets/AppIcon.icon`, generated in c
 
 | Part | Where | Does |
 |---|---|---|
-| Camera planner | `plan.blood` | Groups clicks into zoom segments, runs critically damped springs for the camera and cursor, and computes click pulses. Writes one record per frame. |
+| Camera planner | `plan.blood` | Groups clicks and typing bursts into zoom segments (or takes them from the editor), runs critically damped springs for the camera and cursor, and computes click pulses, cursor fade and camera motion. Finds idle stretches. Writes one record per frame. |
 | Layout | `layout.blood` | Places the content on the canvas for the chosen padding and aspect ratio |
-| Exports | `main.blood` | `ms_plan`, `ms_layout`: the C ABI the native layer calls |
+| Exports | `main.blood` | `ms_plan`, `ms_plan_segments`, `ms_plan_with`, `ms_idle_ranges`, `ms_layout`: the C ABI the native layer calls (kept linked by `mac/shim.c`) |
 | Launcher | `mac/shim.c` | Loads `libMyScreenUI.dylib` from the app bundle and hands over |
 | App shell | `ui/App.swift` | Menu bar item, Liquid Glass capture bar, countdown, recording HUD, hotkeys |
 | Settings | `ui/Settings.swift` | System Settings-style window: sidebar, grouped forms, shortcut recorder |

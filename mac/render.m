@@ -16,6 +16,21 @@ int32_t MSCorePlan(const double *e, size_t ne, const double *s, size_t ns, doubl
     if (!f) f = (int32_t (*)(const double *, size_t, const double *, size_t, double *, size_t))blood("ms_plan");
     return f ? f(e, ne, s, ns, o, no) : 1;
 }
+uint64_t MSCorePlanSegments(const double *e, size_t ne, const double *s, size_t ns, double *o, size_t no) {
+    static uint64_t (*f)(const double *, size_t, const double *, size_t, double *, size_t);
+    if (!f) f = (uint64_t (*)(const double *, size_t, const double *, size_t, double *, size_t))blood("ms_plan_segments");
+    return f ? f(e, ne, s, ns, o, no) : 0;
+}
+int32_t MSCorePlanWith(const double *e, size_t ne, const double *s, size_t ns, const double *g, size_t ng, double *o, size_t no) {
+    static int32_t (*f)(const double *, size_t, const double *, size_t, const double *, size_t, double *, size_t);
+    if (!f) f = (int32_t (*)(const double *, size_t, const double *, size_t, const double *, size_t, double *, size_t))blood("ms_plan_with");
+    return f ? f(e, ne, s, ns, g, ng, o, no) : 1;
+}
+uint64_t MSCoreIdleRanges(const double *e, size_t ne, double d, double m, double *o, size_t no) {
+    static uint64_t (*f)(const double *, size_t, double, double, double *, size_t);
+    if (!f) f = (uint64_t (*)(const double *, size_t, double, double, double *, size_t))blood("ms_idle_ranges");
+    return f ? f(e, ne, d, m, o, no) : 0;
+}
 int32_t MSCoreLayout(double sw, double sh, double p, double a, double ow, double *o, size_t no) {
     static int32_t (*f)(double, double, double, double, double, double *, size_t);
     if (!f) f = (int32_t (*)(double, double, double, double, double, double *, size_t))blood("ms_layout");
@@ -28,7 +43,7 @@ int32_t MSCoreLayout(double sw, double sh, double p, double a, double ow, double
 - (instancetype)init {
     if ((self = [super init])) {
         _backgroundEnabled = NO; _background = 0; _padding = 0.08; _radius = 0.025; _shadow = 0.6; _aspect = 0;
-        _autoZoom = YES; _zoom = 1.8; _cameraSpeed = 5.0; _hold = 1.6; _smoothCursor = YES; _showCursor = YES; _cursorScale = 1.4; _ripple = YES;
+        _autoZoom = YES; _typeZoom = YES; _hideIdleCursor = YES; _zoom = 1.8; _cameraSpeed = 5.0; _hold = 1.6; _smoothCursor = YES; _showCursor = YES; _cursorScale = 1.4; _ripple = YES;
     }
     return self;
 }
@@ -36,14 +51,14 @@ int32_t MSCoreLayout(double sw, double sh, double p, double a, double ow, double
     MSStyle *s = [[MSStyle allocWithZone:zone] init];
     s.backgroundEnabled = _backgroundEnabled; s.background = _background; s.padding = _padding; s.radius = _radius; s.shadow = _shadow; s.aspect = _aspect;
     s.autoZoom = _autoZoom; s.zoom = _zoom; s.cameraSpeed = _cameraSpeed; s.hold = _hold; s.smoothCursor = _smoothCursor; s.showCursor = _showCursor;
-    s.cursorScale = _cursorScale; s.ripple = _ripple;
+    s.cursorScale = _cursorScale; s.ripple = _ripple; s.typeZoom = _typeZoom; s.hideIdleCursor = _hideIdleCursor;
     return s;
 }
 
 static NSString *const kStyleKey = @"defaultStyle";
 static NSArray<NSString *> *style_keys(void) {
     return @[@"backgroundEnabled", @"background", @"padding", @"radius", @"shadow", @"aspect", @"autoZoom", @"zoom", @"cameraSpeed", @"hold",
-             @"smoothCursor", @"showCursor", @"cursorScale", @"ripple"];
+             @"smoothCursor", @"showCursor", @"cursorScale", @"ripple", @"typeZoom", @"hideIdleCursor"];
 }
 
 + (MSStyle *)savedDefault {
@@ -281,15 +296,53 @@ no_cursor:
     return [[body imageByCompositingOverImage:out] imageByCroppingToRect:canvas];
 }
 
+// The settings array every plan call takes (see main.blood).
+#define MS_SETTINGS_COUNT 10
+static void plan_settings(MSStyle *style, double duration, double out[MS_SETTINGS_COUNT]) {
+    double v[MS_SETTINGS_COUNT] = {duration, MS_FPS, style.zoom, style.autoZoom ? 1 : 0, style.smoothCursor ? 1 : 0,
+                                   style.cameraSpeed, style.hold, style.typeZoom ? 1 : 0, style.hideIdleCursor ? 1 : 0, 2.0};
+    memcpy(out, v, sizeof v);
+}
+
 NSData *MSPlanFrames(MSRecording *rec, MSStyle *style, double duration) {
+    return MSPlanFramesWith(rec, style, duration, nil);
+}
+
+NSData *MSPlanFramesWith(MSRecording *rec, MSStyle *style, double duration, NSData *segments) {
     uint64_t n = MSCorePlanFrameCount(duration, MS_FPS);
     NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)n * MS_FRAME_STRIDE * sizeof(double)];
-    double settings[7] = {duration, MS_FPS, style.zoom, style.autoZoom ? 1 : 0, style.smoothCursor ? 1 : 0,
-                          style.cameraSpeed, style.hold};
-    if (n > 0) {
-        MSCorePlan(rec.events.bytes, rec.events.length / sizeof(double), settings, 7,
-                out.mutableBytes, (size_t)n * MS_FRAME_STRIDE);
+    double settings[MS_SETTINGS_COUNT];
+    plan_settings(style, duration, settings);
+    if (n == 0) return out;
+    const double *ev = rec.events.bytes;
+    size_t nev = rec.events.length / sizeof(double);
+    if (segments) {
+        MSCorePlanWith(ev, nev, settings, MS_SETTINGS_COUNT, segments.bytes, segments.length / sizeof(double),
+                       out.mutableBytes, (size_t)n * MS_FRAME_STRIDE);
+    } else {
+        MSCorePlan(ev, nev, settings, MS_SETTINGS_COUNT, out.mutableBytes, (size_t)n * MS_FRAME_STRIDE);
     }
+    return out;
+}
+
+NSData *MSAutoSegments(MSRecording *rec, MSStyle *style, double duration) {
+    double settings[MS_SETTINGS_COUNT];
+    plan_settings(style, duration, settings);
+    // At most one segment per event, plus one.
+    size_t cap = rec.events.length / sizeof(double) / MS_EVENT_STRIDE + 1;
+    NSMutableData *out = [NSMutableData dataWithLength:cap * MS_SEGMENT_STRIDE * sizeof(double)];
+    uint64_t n = MSCorePlanSegments(rec.events.bytes, rec.events.length / sizeof(double), settings, MS_SETTINGS_COUNT,
+                                    out.mutableBytes, cap * MS_SEGMENT_STRIDE);
+    out.length = (NSUInteger)n * MS_SEGMENT_STRIDE * sizeof(double);
+    return out;
+}
+
+NSData *MSIdleRanges(MSRecording *rec, double duration, double min_seconds) {
+    size_t cap = rec.events.length / sizeof(double) / MS_EVENT_STRIDE + 1;
+    NSMutableData *out = [NSMutableData dataWithLength:cap * 2 * sizeof(double)];
+    uint64_t n = MSCoreIdleRanges(rec.events.bytes, rec.events.length / sizeof(double), duration, min_seconds,
+                                  out.mutableBytes, cap * 2);
+    out.length = (NSUInteger)n * 2 * sizeof(double);
     return out;
 }
 
