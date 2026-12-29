@@ -157,6 +157,16 @@ nonisolated func warmUpTextRecognition() {
     if let img = ctx?.makeImage() { _ = recognizeText(in: img) }
 }
 
+/// This process's physical footprint, the number Activity Monitor shows as Memory.
+func footprintBytes() -> UInt64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+    }
+    return kr == KERN_SUCCESS ? info.phys_footprint : 0
+}
+
 /// Recognized text in reading order, one line per observed line. Runs off the main thread.
 nonisolated func recognizeText(in image: CGImage) -> String? {
     let req = VNRecognizeTextRequest()
@@ -267,9 +277,48 @@ final class AppController: NSObject, NSApplicationDelegate {
                 if self?.recorder?.recording != true { self?.setStatusRecording(false) }
             }
         }
-        showBar()
-        // Vision loads its text model lazily, which can take many seconds; do it now, not on the first Copy Text.
-        Task.detached(priority: .utility) { warmUpTextRecognition() }
+        // A relaunch to shed memory (relaunchIfIdle) comes back as just the menu bar item.
+        if ProcessInfo.processInfo.environment[backgroundKey] == nil { showBar() }
+        unsetenv(backgroundKey)
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.relaunchIfIdle() }
+        }
+    }
+
+    // ---- Staying small in the background ----
+    //
+    // AppKit, SwiftUI, Core Image, AVFoundation and Vision keep caches, models and render buffers
+    // long after their windows close, so a used process idles at 50–100 MB against ~11 MB fresh.
+    // Rather than chase every cache, once nothing has been on screen for a while the process
+    // replaces itself (exec: same pid, same permissions) with a fresh copy that shows nothing.
+
+    private let backgroundKey = "MYSCREEN_BACKGROUND"
+    /// Work that runs without a visible window (OCR, a movie export after its editor closed).
+    var busy = 0
+    private var idleSince: Date?
+
+    private var isIdle: Bool {
+        busy == 0 && recorder == nil && windows.isEmpty
+            && !NSApp.windows.contains { $0.isVisible && !(NSStringFromClass(type(of: $0)).contains("StatusBar")) }
+    }
+
+    private func relaunchIfIdle() {
+        guard isIdle else { idleSince = nil; return }
+        let since = idleSince ?? Date()
+        idleSince = since
+        guard Date().timeIntervalSince(since) >= 30, footprintBytes() > 16 << 20 else { return }
+        guard let exe = Bundle.main.executablePath else { return }
+        UserDefaults.standard.synchronize()
+        setenv(backgroundKey, "1", 1)
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        let argv = CommandLine.arguments.map { strdup($0) } + [nil]
+        // Only returns on failure; then carry on as we are.
+        posix_spawn(nil, exe, nil, &attr, argv, environ)
+        posix_spawnattr_destroy(&attr)
+        unsetenv(backgroundKey)
+        idleSince = nil
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -483,15 +532,22 @@ final class AppController: NSObject, NSApplicationDelegate {
     @objc private func captureText() {
         if recorder?.recording == true { return }
         bar?.orderOut(nil)
+        // Vision loads its text model lazily, which can take seconds; start while the area is being picked.
+        busy += 1
+        Task.detached(priority: .userInitiated) {
+            warmUpTextRecognition()
+            await MainActor.run { self.busy -= 1 }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             MSPickTarget(.area) { [weak self] t in
                 guard let self, let t else { return }
                 MSTakeScreenshot(t) { image, error in
                     guard let image else { MSShowError("Couldn't capture the area", error); return }
                     let rect = t.globalRect
+                    self.busy += 1
                     Task.detached(priority: .userInitiated) {
                         let text = recognizeText(in: image)
-                        await MainActor.run { self.finishText(text, near: rect) }
+                        await MainActor.run { self.busy -= 1; self.finishText(text, near: rect) }
                     }
                 }
             }

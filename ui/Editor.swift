@@ -313,8 +313,10 @@ final class EditorModel: ObservableObject {
     private func exportMovie(to url: URL, width: Double) {
         guard let recording, let asset, let track else { return }
         exportProgress = 0
+        AppController.shared.busy += 1  // the window may close before the export finishes
         let ex = MSExportMovie(recording, asset, track, style, width, url) { error, cancelled in
             MainActor.assumeIsolated {
+                AppController.shared.busy -= 1
                 self.exportProgress = nil
                 self.exportSession = nil
                 if let error { MSShowError("Export failed", error) }
