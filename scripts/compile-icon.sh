@@ -4,10 +4,12 @@
 # Also refreshes the committed assets/AppIcon.icns, which bundle.sh uses when actool is missing.
 set -eu
 cd "$(dirname "$0")/.."
-OUT=build/icon
+# Absolute paths: actool hands off to a long-lived agent that resolves relative ones against its own cwd.
+ROOT=$(pwd)
+OUT="$ROOT/build/icon"
 rm -rf "$OUT"
 mkdir -p "$OUT"
-xcrun actool assets/AppIcon.icon --compile "$OUT" --platform macosx \
+xcrun actool "$ROOT/assets/AppIcon.icon" --compile "$OUT" --platform macosx \
     --minimum-deployment-target 26.0 --app-icon AppIcon --standalone-icon-behavior all \
     --output-partial-info-plist "$OUT/partial.plist" \
     --output-format human-readable-text --errors --warnings >"$OUT/actool.log" 2>&1 || {

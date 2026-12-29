@@ -1,5 +1,6 @@
 // The app shell: menu bar item, the Liquid Glass capture bar, countdown and recording HUD.
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 import Vision
@@ -121,6 +122,7 @@ struct RecordingHUD: View {
     let elapsed: () -> TimeInterval
     let stop: () -> Void
     let stopHint: String
+    let microphone: Bool
     @State private var pulse = false
 
     var body: some View {
@@ -136,6 +138,12 @@ struct RecordingHUD: View {
                 Text(String(format: "%d:%02d", s / 60, s % 60))
                     .font(.system(size: 14, weight: .medium).monospacedDigit())
             }
+            if microphone {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .help("Recording the microphone")
+            }
             Button(action: stop) { Label("Stop", systemImage: "stop.fill") }
                 .buttonStyle(.glass)
                 .help("Stop recording (\(stopHint))")
@@ -146,6 +154,24 @@ struct RecordingHUD: View {
         .glassEffect(.regular, in: .capsule)
         .padding(24)
     }
+}
+
+/// The live webcam in a circle, shown while recording (MyScreen's windows are never recorded).
+final class CameraBubbleView: NSView {
+    init(session: AVCaptureSession, diameter: CGFloat) {
+        super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
+        wantsLayer = true
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = bounds
+        layer?.addSublayer(preview)
+        layer?.cornerRadius = diameter / 2
+        layer?.masksToBounds = true
+        layer?.borderWidth = 2
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.8).cgColor
+        layer?.backgroundColor = NSColor.black.cgColor
+    }
+    required init?(coder: NSCoder) { nil }
 }
 
 /// Run one recognition on a tiny image so the model is loaded before it's needed.
@@ -198,7 +224,9 @@ struct ScreenshotPreview: View {
     let copy: () -> Void
     let edit: () -> Void
     let hover: (Bool) -> Void
+    var drag: () -> Void = {}  // starts dragging the image into another app
     @State private var hovering = false
+    @GestureState private var dragging = false
 
     private var size: CGSize {
         let maxW = 220.0, maxH = 150.0
@@ -233,6 +261,11 @@ struct ScreenshotPreview: View {
             .glassEffect(.regular, in: .rect(cornerRadius: 18))
             .contentShape(.rect(cornerRadius: 18))
             .onTapGesture(count: 2, perform: edit)
+            .gesture(DragGesture(minimumDistance: 4).updating($dragging) { _, started, _ in
+                guard !started else { return }
+                started = true
+                MainActor.assumeIsolated { drag() }
+            })
             .onHover { h in
                 withAnimation(.easeOut(duration: 0.15)) { hovering = h }
                 hover(h)
@@ -260,6 +293,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var status: NSStatusItem!
     private var bar: FloatingPanel?
     private var hud: FloatingPanel?
+    private var cameraBubble: NSPanel?
     private var countdownPanel: FloatingPanel?
     private var recorder: MSRecorder?
     private var windows: [NSWindow] = []  // editors and Settings: the app shows in the Dock while any is open
@@ -511,6 +545,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func deliver(_ image: CGImage, scale: Double) {
+        MSRefreshWallpaper()  // in case the look uses the desktop picture
         switch MSPrefAfterScreenshot() {
         case .preview:
             showPreview(image, scale: scale)
@@ -606,6 +641,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             },
             hover: { [weak self] inside in
                 if inside { self?.previewTimer?.invalidate() } else { self?.schedulePreviewDismiss() }
+            },
+            drag: { [weak self] in
+                guard let p = self?.preview, let v = p.contentView, let e = NSApp.currentEvent else { return }
+                self?.previewTimer?.invalidate()
+                p.alphaValue = 0.5
+                ImageDrag.shared.begin(from: v, event: e, name: MSScreenshotName(), thumbnail: image,
+                                       png: { MSStyledPNG(image, scale, MSStyle.savedDefault()) },
+                                       ended: { [weak self] in self?.dismissPreview(animated: false) })
             })
         let p = floatingPanel(view)
         p.isMovableByWindowBackground = false
@@ -662,6 +705,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         let model = Countdown(secs)
         let p = floatingPanel(CountdownView(model: model))
         p.ignoresMouseEvents = true
+        p.sharingType = .none
         let f = screen(containing: t.globalRect).frame
         p.setFrameOrigin(NSPoint(x: f.midX - p.frame.width / 2, y: f.midY - p.frame.height / 2))
         p.orderFrontRegardless()
@@ -709,18 +753,49 @@ final class AppController: NSObject, NSApplicationDelegate {
         hideHud()
     }
 
+    /// Room around the HUD's glass for its shadow (RecordingHUD's outer padding).
+    private let hudInset: CGFloat = 24
+
     private func showHud(_ t: MSTarget) {
         let hint = MSShortcutLabel(MSShortcutFor(.captureBar))
         let p = floatingPanel(RecordingHUD(elapsed: { [weak self] in self?.recorder?.elapsed ?? 0 },
-                                           stop: { [weak self] in self?.stopRecording() }, stopHint: hint))
-        placeAtBottom(p, of: screen(containing: t.globalRect))
+                                           stop: { [weak self] in self?.stopRecording() }, stopHint: hint,
+                                           microphone: recorder?.microphone == true))
+        p.sharingType = .none  // belt and braces: the capture filter already leaves MyScreen out
+        // Bottom-right of the recorded screen, 20 pt from the edges of the glass.
+        let v = screen(containing: t.globalRect).visibleFrame
+        p.setFrameOrigin(NSPoint(x: v.maxX - p.frame.width + hudInset - 20, y: v.minY - hudInset + 20))
         p.orderFrontRegardless()
         hud = p
+        if let session = recorder?.cameraSession { showCameraBubble(session, above: p) }
+    }
+
+    private func showCameraBubble(_ session: AVCaptureSession, above hud: NSWindow) {
+        let d: CGFloat = 150
+        let b = NSPanel(contentRect: NSRect(x: 0, y: 0, width: d, height: d),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        b.isOpaque = false
+        b.backgroundColor = .clear
+        b.hasShadow = true
+        b.level = .statusBar
+        b.isMovableByWindowBackground = true
+        b.isReleasedWhenClosed = false
+        b.hidesOnDeactivate = false
+        b.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        b.sharingType = .none
+        b.contentView = CameraBubbleView(session: session, diameter: d)
+        let glass = hud.frame.insetBy(dx: hudInset, dy: hudInset)
+        b.setFrameOrigin(NSPoint(x: glass.maxX - d, y: glass.maxY + 12))
+        b.orderFrontRegardless()
+        cameraBubble = b
     }
 
     private func hideHud() {
         hud?.orderOut(nil)
         hud = nil
+        cameraBubble?.orderOut(nil)
+        cameraBubble?.contentView = nil  // let go of the capture session
+        cameraBubble = nil
     }
 
     func openRecordingEditor(_ rec: MSRecording) {

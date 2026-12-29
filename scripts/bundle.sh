@@ -45,6 +45,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>NSHumanReadableCopyright</key><string>MyScreen</string>
+    <key>NSMicrophoneUsageDescription</key><string>MyScreen records your voice with a recording when you turn on Record microphone.</string>
+    <key>NSCameraUsageDescription</key><string>MyScreen records your camera alongside a recording when you turn on Camera.</string>
 </dict>
 </plist>
 PLIST

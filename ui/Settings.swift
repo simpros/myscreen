@@ -1,5 +1,6 @@
 // Settings, laid out like System Settings: a sidebar of panes, each a grouped Form.
 import AppKit
+import AVFoundation
 import ServiceManagement
 import SwiftUI
 
@@ -284,6 +285,14 @@ struct ScreenshotsPane: View {
 
 struct RecordingPane: View {
     @AppStorage("countdown") private var countdown = 3
+    @AppStorage("recordMicrophone") private var mic = false
+    @AppStorage("microphoneID") private var micID = ""
+    @AppStorage("recordSystemAudio") private var systemAudio = false
+    @AppStorage("recordCamera") private var camera = false
+    @AppStorage("cameraID") private var cameraID = ""
+    @AppStorage("recordKeys") private var keys = true
+    @State private var trusted = MSAccessibilityTrusted(false)
+
     var body: some View {
         Form {
             Section {
@@ -295,6 +304,75 @@ struct RecordingPane: View {
                     Text("Countdown")
                     Text("Time to get ready before recording starts.")
                 }
+            }
+            Section {
+                Toggle(isOn: access($mic, .audio)) {
+                    Text("Record microphone")
+                    Text("Your voice, as an audio track of the recording.")
+                }
+                if mic { devicePicker("Microphone", .audio, $micID) }
+                Toggle(isOn: $systemAudio) {
+                    Text("Record system audio")
+                    Text("Sound from your apps, without MyScreen's own sounds.")
+                }
+            } header: {
+                Text("Audio")
+            }
+            Section {
+                Toggle(isOn: access($camera, .video)) {
+                    Text("Record camera")
+                    Text("Records your camera too, shown as a bubble you can place in the editor.")
+                }
+                if camera { devicePicker("Camera", .video, $cameraID) }
+            } header: {
+                Text("Camera")
+            }
+            Section {
+                Toggle(isOn: Binding(get: { keys }, set: { on in
+                    keys = on
+                    if on { trusted = MSAccessibilityTrusted(true) }
+                })) {
+                    Text("Record keystrokes")
+                    Text("Shows the keys you press, and lets the camera follow your typing.")
+                }
+                if keys && !trusted {
+                    LabeledContent {
+                        Button("Open System Settings") {
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                        }
+                    } label: {
+                        Label("MyScreen doesn't have Accessibility access", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Keyboard")
+            } footer: {
+                Text("Keystrokes need Accessibility access, under System Settings › Privacy & Security › Accessibility. Keys typed into password fields are never recorded.")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            trusted = MSAccessibilityTrusted(false)
+        }
+    }
+
+    /// A toggle that asks for microphone or camera access when it's switched on.
+    private func access(_ value: Binding<Bool>, _ type: AVMediaType) -> Binding<Bool> {
+        Binding(get: { value.wrappedValue }, set: { on in
+            value.wrappedValue = on
+            guard on else { return }
+            MSRequestCaptureAccess(type) { granted in if !granted { value.wrappedValue = false } }
+        })
+    }
+
+    private func devicePicker(_ title: String, _ type: AVMediaType, _ id: Binding<String>) -> some View {
+        let devices = MSCaptureDevices(type)
+        return Picker(title, selection: id) {
+            Text("System Default").tag("")
+            ForEach(devices, id: \.[0]) { d in Text(d[1]).tag(d[0]) }
+            // A device that's unplugged right now keeps its place; recording falls back to the default.
+            if !id.wrappedValue.isEmpty && !devices.contains(where: { $0[0] == id.wrappedValue }) {
+                Text("Unavailable Device").tag(id.wrappedValue)
             }
         }
     }

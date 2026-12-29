@@ -3,10 +3,17 @@
 Polished screenshots and screen recordings for macOS, for showing new features to stakeholders.
 
 - **Capture bar** in native Liquid Glass (macOS 26+): pick the entire screen, a window (hover and click), or an area (drag).
-- **Screenshots** land in an editor. Out of the box you get the plain capture; switch on **Background** for a gradient, padding, rounded corners and a soft shadow.
+- **Screenshots** land in an editor. Out of the box you get the plain capture; switch on **Background** for a backdrop (gradients, mesh gradients, a solid color, your desktop picture, or the capture itself blurred), padding, rounded corners, a soft shadow, and optionally a macOS-style **window frame** with traffic lights.
 - **Crop** (C) by dragging over the part to keep (Reset in the inspector), and **zoom** the view with a pinch or ⌘+ / ⌘− / ⌘0.
-- **Circles and arrows** from the tools in the window toolbar (keys V, O, A): drag to draw, select to move or reshape by the handles, ⌫ to delete. Color and line width in the inspector; your last choice is used for the next one.
-- **Recordings** hide the real cursor and redraw a smoothed one. The camera **zooms toward your clicks automatically** and eases back out. Click ripples show where you clicked. Zoom amount, zoom speed and how long it lingers are adjustable. Export as MP4 at 1080p, 1440p or 4K.
+- **Annotate** from the tools in the window toolbar: Rectangle (R; outline, filled or highlighter), Circle (O), Arrow (A), Text (T; click and type, with a halo so it reads anywhere), numbered Steps (N; click to drop 1, 2, 3…, they renumber when one goes), Redact (B; pixelate or blur, destroyed in the exported pixels, not just covered) and Spotlight (S; dims everything else). Drag to draw or click for a default size; select to move, resize by the handles, nudge with the arrow keys, ⌫ to delete. Color, width and style in the inspector; your last choice is used for the next one. **Undo/redo** (⌘Z / ⇧⌘Z) covers marks, crop and look.
+- **Get it out**: Copy (⌘C), Export as PNG, JPEG or HEIC, or drag the image into another app from the toolbar's handle, by ⌥-dragging the canvas, or straight from the floating thumbnail after a capture.
+- **Recordings** hide the real cursor and redraw a smoothed one that fades out when idle. The camera **zooms toward your clicks** and, while you type, **toward the text caret**, looking ahead so it lands as the click happens, without swinging. Click ripples, subtle **motion blur** on camera moves, a glass **keystroke** pill for shortcuts (never typed text or passwords), **microphone and system audio**, and an optional **webcam** bubble in the corner of your choice. The recording controls sit at the bottom right and never end up in the video.
+- **Video timeline** under the player: filmstrip, ruler and a red playhead to scrub (Space plays, J/K/L shuttle, ←/→ step a frame, pinch or ⌘+ / ⌘− / ⌘0 to zoom the timeline).
+  - **Trim** by dragging the ends of the clip; **split** at the playhead with S or ⌘B, select a piece and press ⌫ to cut it out (the rest closes up).
+  - **Zoom segments** sit on their own track as pills, starting from the automatic ones: drag to move, drag the ends to resize, double-click empty track (or Z) to add, ⌫ to delete. Per zoom: amount and focus (Auto follows clicks and the caret, Pick Point holds a spot you click on the video). Reset to Auto in the inspector.
+  - **Speed up idle moments** (2×, 4× or 8×) plays stretches without clicks, typing or movement faster; they show hatched on the clip, and each one's badge switches it back to normal speed. Above 2× their sound fades out.
+  - Everything is undoable (⌘Z) and saved with the recording, so it reopens as you left it.
+- **Export** a recording as MP4 (1080p, 1440p, 4K, with its sound) or as an animated **GIF** (640–1280 px, 10–20 fps). **Copy** (⌘C) renders a temporary MP4 or GIF (pick in the Copy button's menu) and puts the file on the clipboard, ready to paste into Slack, Mail or Finder.
 - Native SwiftUI interface: System Settings-style Settings, a Preview-style editor with toolbar tools and an inspector, Liquid Glass capture bar and HUD.
 
 Press **⇧⌘6** anywhere to open the capture bar, or to stop a recording. In Settings (⌘,) you can record any shortcut, add direct ones (screenshot an area, window or the screen; record an area or the screen), and set launch at login, the countdown, and what happens after a screenshot (open the editor, copy, or save). **Save as Default** in the editor makes the current look the starting point for new captures. Raw recordings go to `~/Movies/MyScreen` (also changeable in Settings), each with a `.myscreen.json` cursor track, so you can reopen them and restyle later.
@@ -45,7 +52,7 @@ blood build myscreen.main -o build/myscreen
 
 `MS_WINDOW_TEST=1` makes `--selftest` screenshot the frontmost window the way the picker does; it needs Screen Recording, so run it through the app: `open -W -n --env MS_WINDOW_TEST=1 ~/Applications/MyScreen.app --args --selftest /tmp/ms`.
 
-`--selftest` alone needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and a marked-up export (`marked.png`), so you can check changes by eye.
+`--selftest` alone needs no permissions. It writes `still.png`, `export.mp4`, extracted frames, real captures of the Settings and editor windows, and marked-up exports (`marked.png/.jpg/.heic` with every annotation tool, `bg-*.png` with the other backdrops), so you can check changes by eye. It also edits a recording with a cut and a sped-up stretch and checks the composition, `timeline.mp4` (with audio) and `timeline.gif` durations and frame counts, drives the video editor (split, cut, undo, persistence) and captures it as `window-timeline.png`.
 
 The app icon is an Icon Composer document, `assets/AppIcon.icon`, generated in code: `xcrun swift scripts/make-icon.swift && ./scripts/compile-icon.sh` (open it in Icon Composer to tweak the glass). `bundle.sh` compiles it into the Liquid Glass `Assets.car`.
 
@@ -59,9 +66,10 @@ The app icon is an Icon Composer document, `assets/AppIcon.icon`, generated in c
 | Launcher | `mac/shim.c` | Loads `libMyScreenUI.dylib` from the app bundle and hands over |
 | App shell | `ui/App.swift` | Menu bar item, Liquid Glass capture bar, countdown, recording HUD, hotkeys |
 | Settings | `ui/Settings.swift` | System Settings-style window: sidebar, grouped forms, shortcut recorder |
-| Editor | `ui/Editor.swift` | Canvas with live vector circles/arrows, toolbar tools, inspector, PNG/MP4 export |
-| Capture | `mac/capture.m` | Window/area picker, ScreenCaptureKit screenshots and `SCRecordingOutput` recording, cursor tracking |
-| Rendering | `mac/render.m`, `mac/engine.m` | One Core Image pipeline, used for preview (`AVVideoCompositing`) and export |
+| Editor | `ui/Editor.swift`, `ui/Marks.swift`, `ui/Share.swift` | Canvas with live vector marks, toolbar tools, inspector, undo, PNG/JPEG/HEIC export, drag out |
+| Video editor | `ui/VideoEditor.swift`, `ui/Timeline.swift`, `ui/VideoEffects.swift` | Edits (trims, cuts, speed-ups, zoom segments) saved in the sidecar, the timeline, effects, MP4/GIF export and copy |
+| Capture | `mac/capture.m` | Window/area picker, ScreenCaptureKit screenshots and `SCRecordingOutput` recording (screen, system audio, mic, webcam), cursor and keystroke tracking |
+| Rendering | `mac/render.m`, `mac/engine.m`, `mac/still.m`, `mac/effects.m` | One Core Image pipeline, used for preview (`AVVideoCompositing`) and export; backdrops, window frame and redaction; cursor fade, motion blur, keystroke pill and webcam bubble. `MSEditedMovie` turns the kept pieces and their speeds into one composition (every audio track, the webcam aligned); the compositor maps its time back to the recording's. GIFs get one movie-wide palette and only the changed rectangle per frame |
 | Prefs, shortcuts | `mac/prefs.m`, `mac/shortcut.m` | Preferences, global hotkeys, shortcut storage |
 
 Blood calls into `ms_app_run`. The native side calls back into the Blood exports on the main thread only. The compositor reads a precomputed frame track, so Blood code never runs on AVFoundation's render threads.
