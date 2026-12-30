@@ -9,9 +9,11 @@ private enum Row {
     static let clip: CGFloat = 52
     static let gap: CGFloat = 8
     static let zoom: CGFloat = 26
+    static let speed: CGFloat = 22
     static let pad: CGFloat = 16   // left and right
     static var clipY: CGFloat { ruler + 2 }
-    static var zoomY: CGFloat { clipY + clip + gap }
+    static var speedY: CGFloat { clipY + clip + gap }
+    static var zoomY: CGFloat { speedY + speed + gap }
     static var height: CGFloat { zoomY + zoom + 12 }
 }
 
@@ -44,10 +46,12 @@ struct TransportBar: View {
             Spacer()
             Button { v.splitAtPlayhead() } label: { Label("Split", systemImage: "scissors") }
                 .help("Split at the playhead (S)")
+            Button { v.addSpeed(at: v.playhead) } label: { Label("Add Speed-Up", systemImage: "forward") }
+                .help("Add a speed-up at the playhead (F)")
             Button { v.addSegment(at: v.playhead) } label: { Label("Add Zoom", systemImage: "plus.magnifyingglass") }
                 .help("Add a zoom at the playhead (Z)")
             Button { v.deleteSelection() } label: { Label("Delete", systemImage: "trash") }
-                .help("Delete the selected piece or zoom (⌫)")
+                .help("Delete the selected piece, speed-up or zoom (⌫)")
                 .disabled(v.selection == .none)
         }
         .labelStyle(.iconOnly)
@@ -64,6 +68,8 @@ struct TimelineTracks: View {
         case none, scrub, trimStart, trimEnd
         case move(UUID, ZoomSegment, Double)  // segment, as it was, grab offset (timeline seconds)
         case resizeStart(UUID), resizeEnd(UUID)
+        case moveSpeed(UUID, SpeedSpan, Double)
+        case speedStart(UUID), speedEnd(UUID)
         case ignore
     }
     @State private var mode = Mode.none
@@ -79,6 +85,14 @@ struct TimelineTracks: View {
             ScrollView(.horizontal) {
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, size in drawTracks(&ctx, size) }
+                // Speed-ups: amber pills.
+                ForEach(v.speedSpans) { s in
+                    let r = speedRect(s, w)
+                    if r.width > 1 { SpeedPill(span: s, selected: v.selectedSpeed?.id == s.id, width: r.width)
+                        .frame(width: r.width, height: r.height)
+                        .offset(x: r.minX, y: r.minY)
+                    }
+                }
                 // Zoom segments: glass pills.
                 ForEach(v.segments) { s in
                     let r = segmentRect(s, w)
@@ -137,20 +151,23 @@ struct TimelineTracks: View {
         return CGRect(x: a, y: Row.clipY, width: b - a, height: Row.clip).insetBy(dx: 1, dy: 0)
     }
 
-    private func badgeRects(_ w: CGFloat) -> [(CGRect, Span, Bool)] {
-        v.idleSpans.compactMap { s in
-            let a = x(s.span.a, w), b = x(s.span.b, w)
-            guard b - a > 30 else { return nil }
-            let bw: CGFloat = 38
-            return (CGRect(x: (a + b) / 2 - bw / 2, y: Row.clipY + Row.clip - 22, width: bw, height: 17), s.span, s.on)
-        }
+    private func speedRect(_ s: SpeedSpan, _ w: CGFloat) -> CGRect {
+        let a = x(max(s.start, v.edits.trim.a), w), b = x(min(s.end, v.edits.trim.b), w)
+        return CGRect(x: a, y: Row.speedY + 2, width: max(0, b - a), height: Row.speed - 4)
     }
 
     private func ghostRect(_ w: CGFloat) -> CGRect? {
-        guard let h = hover, mode == .none, h.y >= Row.zoomY, h.y <= Row.zoomY + Row.zoom else { return nil }
+        guard let h = hover, mode == .none else { return nil }
         let t = src(h.x, w)
-        if v.segments.contains(where: { t >= $0.start - 0.05 && t <= $0.end + 0.05 }) { return nil }
-        return CGRect(x: h.x - 14, y: Row.zoomY + 2, width: 28, height: Row.zoom - 4)
+        if h.y >= Row.zoomY, h.y <= Row.zoomY + Row.zoom {
+            if v.segments.contains(where: { t >= $0.start - 0.05 && t <= $0.end + 0.05 }) { return nil }
+            return CGRect(x: h.x - 14, y: Row.zoomY + 2, width: 28, height: Row.zoom - 4)
+        }
+        if h.y >= Row.speedY, h.y <= Row.speedY + Row.speed {
+            if v.speedSpans.contains(where: { t >= $0.start - 0.05 && t <= $0.end + 0.05 }) { return nil }
+            return CGRect(x: h.x - 14, y: Row.speedY + 2, width: 28, height: Row.speed - 4)
+        }
+        return nil
     }
 
     // ---- Drawing ----
@@ -164,6 +181,12 @@ struct TimelineTracks: View {
         if v.segments.isEmpty {
             ctx.draw(Text("Double-click to add a zoom").font(.caption).foregroundStyle(.tertiary),
                      at: CGPoint(x: lane.midX, y: lane.midY))
+        }
+        let slane = CGRect(x: Row.pad, y: Row.speedY, width: w - 2 * Row.pad, height: Row.speed)
+        ctx.fill(Path(roundedRect: slane, cornerRadius: Row.speed / 2, style: .continuous), with: .color(.primary.opacity(0.05)))
+        if v.speedSpans.isEmpty {
+            ctx.draw(Text("Double-click to add a speed-up").font(.caption).foregroundStyle(.tertiary),
+                     at: CGPoint(x: slane.midX, y: slane.midY))
         }
 
         // The clip: one rounded filmstrip per piece.
@@ -183,26 +206,22 @@ struct TimelineTracks: View {
                 }
                 tx += tile
             }
-            // Sped-up stretches: hatched, with a badge.
-            for s in v.idleSpans where s.span.b > p.a && s.span.a < p.b {
-                let a = max(x(s.span.a, w), r.minX), b = min(x(s.span.b, w), r.maxX)
+            // Sped-up stretches: hatched.
+            for s in v.speedSpans where s.end > p.a && s.start < p.b {
+                let a = max(x(s.start, w), r.minX), b = min(x(s.end, w), r.maxX)
+                guard b > a else { continue }
                 let ir = CGRect(x: a, y: r.minY, width: b - a, height: r.height)
-                if s.on {
-                    c.fill(Path(ir), with: .color(.black.opacity(0.35)))
-                    var stripes = Path()
-                    var sx = ir.minX - ir.height
-                    while sx < ir.maxX {
-                        stripes.move(to: CGPoint(x: sx, y: ir.maxY))
-                        stripes.addLine(to: CGPoint(x: sx + ir.height, y: ir.minY))
-                        sx += 7
-                    }
-                    var hc = c
-                    hc.clip(to: Path(ir))
-                    hc.stroke(stripes, with: .color(.white.opacity(0.28)), lineWidth: 2)
-                } else {
-                    c.stroke(Path(ir.insetBy(dx: 1, dy: 1)), with: .color(.white.opacity(0.6)),
-                             style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                c.fill(Path(ir), with: .color(.black.opacity(0.35)))
+                var stripes = Path()
+                var sx = ir.minX - ir.height
+                while sx < ir.maxX {
+                    stripes.move(to: CGPoint(x: sx, y: ir.maxY))
+                    stripes.addLine(to: CGPoint(x: sx + ir.height, y: ir.minY))
+                    sx += 7
                 }
+                var hc = c
+                hc.clip(to: Path(ir))
+                hc.stroke(stripes, with: .color(.white.opacity(0.28)), lineWidth: 2)
             }
             // Trimmed away: dimmed.
             if trim.a > p.a { c.fill(Path(CGRect(x: r.minX, y: r.minY, width: x(min(trim.a, p.b), w) - r.minX, height: r.height)), with: .color(.black.opacity(0.62))) }
@@ -212,15 +231,6 @@ struct TimelineTracks: View {
                 ctx.stroke(Path(roundedRect: r.insetBy(dx: 1.25, dy: 1.25), cornerRadius: 6, style: .continuous),
                            with: .color(.accentColor), lineWidth: 2.5)
             }
-        }
-        for (r, _, on) in badgeRects(w) {
-            let cap = Path(roundedRect: r, cornerRadius: r.height / 2, style: .continuous)
-            ctx.fill(cap, with: .color(on ? .black.opacity(0.6) : .white.opacity(0.75)))
-            let label = on ? "\(Int(v.edits.speedFactor))×" : "1×"
-            ctx.draw(Text(Image(systemName: on ? "forward.fill" : "play.fill")).font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(on ? .white : .black.opacity(0.7)), at: CGPoint(x: r.minX + 10, y: r.midY))
-            ctx.draw(Text(label).font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(on ? .white : .black.opacity(0.7)), at: CGPoint(x: r.midX + 5, y: r.midY))
         }
         // Trim handles at both ends of what's kept.
         let dragging = mode == .trimStart || mode == .trimEnd
@@ -263,7 +273,10 @@ struct TimelineTracks: View {
 
     // ---- Mouse ----
 
-    private enum Hit { case ruler, trimStart, trimEnd, badge(Span, Bool), piece(Span), segEdge(UUID, Bool), segBody(UUID), zoomLane, nothing }
+    private enum Hit {
+        case ruler, trimStart, trimEnd, piece(Span), segEdge(UUID, Bool), segBody(UUID), zoomLane
+        case speedEdge(UUID, Bool), speedBody(UUID), speedLane, nothing
+    }
 
     private func hit(_ p: CGPoint, _ w: CGFloat) -> Hit {
         if p.y < Row.clipY { return .ruler }
@@ -272,11 +285,22 @@ struct TimelineTracks: View {
             let ta = x(trim.a, w), tb = x(trim.b, w)
             if abs(p.x - (ta + 4)) <= 8 { return .trimStart }
             if abs(p.x - (tb - 4)) <= 8 { return .trimEnd }
-            if let b = badgeRects(w).first(where: { $0.0.insetBy(dx: -3, dy: -3).contains(p) }) { return .badge(b.1, b.2) }
             if let piece = v.pieces.first(where: { pieceRect($0, w).insetBy(dx: -1, dy: 0).contains(CGPoint(x: p.x, y: Row.clipY + 1)) }) {
                 return .piece(piece)
             }
             return .nothing
+        }
+        if p.y >= Row.speedY - 2 && p.y <= Row.speedY + Row.speed + 2 {
+            let order = v.speedSpans.sorted { a, _ in a.id == v.selectedSpeed?.id }
+            for s in order {
+                let r = speedRect(s, w)
+                guard r.width > 0, r.insetBy(dx: -5, dy: -3).contains(p) else { continue }
+                let edge = min(7, r.width / 4)
+                if p.x <= r.minX + edge { return .speedEdge(s.id, true) }
+                if p.x >= r.maxX - edge { return .speedEdge(s.id, false) }
+                return .speedBody(s.id)
+            }
+            return .speedLane
         }
         if p.y >= Row.zoomY - 2 && p.y <= Row.zoomY + Row.zoom + 2 {
             // The selected one wins where pills touch.
@@ -296,9 +320,8 @@ struct TimelineTracks: View {
 
     private func setCursor(_ p: CGPoint, _ w: CGFloat) {
         switch hit(p, w) {
-        case .trimStart, .trimEnd, .segEdge: NSCursor.resizeLeftRight.set()
-        case .segBody: NSCursor.openHand.set()
-        case .badge: NSCursor.pointingHand.set()
+        case .trimStart, .trimEnd, .segEdge, .speedEdge: NSCursor.resizeLeftRight.set()
+        case .segBody, .speedBody: NSCursor.openHand.set()
         default: NSCursor.arrow.set()
         }
     }
@@ -319,9 +342,24 @@ struct TimelineTracks: View {
         case .trimEnd:
             mode = .trimEnd
             v.player.pause()
-        case .badge(let s, let on):
-            v.setIdle(s, on: !on)
-            mode = .ignore
+        case .speedEdge(let id, let start):
+            v.selection = .speed(id)
+            mode = start ? .speedStart(id) : .speedEnd(id)
+            v.player.pause()
+        case .speedBody(let id):
+            v.selection = .speed(id)
+            guard let s = v.speedSpans.first(where: { $0.id == id }) else { mode = .ignore; return }
+            if double {
+                v.seek(source: (s.start + s.end) / 2)
+                mode = .ignore
+                return
+            }
+            mode = .moveSpeed(id, s, timeline(p.x, w) - v.visible(s.start))
+            v.player.pause()
+            NSCursor.closedHand.set()
+        case .speedLane:
+            v.selection = .none
+            if double { v.addSpeed(at: src(p.x, w)); mode = .ignore } else { mode = .scrub; v.player.pause() }
         case .piece(let piece):
             v.selection = .piece(piece.a)
             mode = .scrub
@@ -375,9 +413,32 @@ struct TimelineTracks: View {
             v.liveSegments { segs in
                 if let i = segs.firstIndex(where: { $0.id == id }) { segs[i].end = t.clamped(segs[i].start + 0.3, hi) }
             }
+        case .moveSpeed(let id, let s0, let grab):
+            let len = s0.end - s0.start
+            let (lo, hi) = speedNeighbors(id)
+            let start = v.source(max(0, timeline(p.x, w) - grab)).clamped(lo, max(lo, hi - len))
+            v.liveSpeeds { ss in
+                if let i = ss.firstIndex(where: { $0.id == id }) { ss[i].start = start; ss[i].end = start + len }
+            }
+        case .speedStart(let id):
+            let (lo, _) = speedNeighbors(id)
+            v.liveSpeeds { ss in
+                if let i = ss.firstIndex(where: { $0.id == id }) { ss[i].start = t.clamped(lo, ss[i].end - 0.3) }
+            }
+        case .speedEnd(let id):
+            let (_, hi) = speedNeighbors(id)
+            v.liveSpeeds { ss in
+                if let i = ss.firstIndex(where: { $0.id == id }) { ss[i].end = t.clamped(ss[i].start + 0.3, hi) }
+            }
         default:
             break
         }
+    }
+
+    private func speedNeighbors(_ id: UUID) -> (Double, Double) {
+        let ss = v.speedSpans.sorted { $0.start < $1.start }
+        guard let i = ss.firstIndex(where: { $0.id == id }) else { return (0, v.duration) }
+        return (i > 0 ? ss[i - 1].end : 0, i + 1 < ss.count ? ss[i + 1].start : v.duration)
     }
 
     /// The free room around a segment: the previous one's end and the next one's start.
@@ -393,6 +454,8 @@ struct TimelineTracks: View {
             case .trimStart, .trimEnd: v.commit("Trim", from: before, rebuildMovie: true)
             case .move: v.commit("Move Zoom", from: before, rebuildMovie: false)
             case .resizeStart, .resizeEnd: v.commit("Resize Zoom", from: before, rebuildMovie: false)
+            case .moveSpeed: v.commit("Move Speed-Up", from: before, rebuildMovie: true)
+            case .speedStart, .speedEnd: v.commit("Resize Speed-Up", from: before, rebuildMovie: true)
             default: break
             }
         }
@@ -457,6 +520,39 @@ struct ZoomPill: View {
                     Capsule().fill(.white).frame(width: 3, height: 10)
                     Spacer()
                     Capsule().fill(.white).frame(width: 3, height: 10)
+                }
+                .padding(.horizontal, 5)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// A speed-up: an amber pill with its speed.
+struct SpeedPill: View {
+    let span: SpeedSpan
+    let selected: Bool
+    let width: CGFloat
+
+    var body: some View {
+        let tint = Color(red: 0.95, green: 0.6, blue: 0.15)
+        HStack(spacing: 3) {
+            if width > 40 { Image(systemName: "forward.fill").font(.system(size: 8, weight: .bold)) }
+            if width > 22 { Text(VideoInspector.label(span.speed)).monospacedDigit() }
+        }
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Capsule().fill(LinearGradient(colors: [tint.opacity(selected ? 0.95 : 0.78), tint.opacity(selected ? 0.85 : 0.62)],
+                                                  startPoint: .top, endPoint: .bottom)))
+        .overlay(Capsule().strokeBorder(.white.opacity(selected ? 1 : 0.3), lineWidth: selected ? 1.5 : 0.75))
+        .overlay {
+            if selected {
+                HStack {
+                    Capsule().fill(.white).frame(width: 3, height: 8)
+                    Spacer()
+                    Capsule().fill(.white).frame(width: 3, height: 8)
                 }
                 .padding(.horizontal, 5)
             }

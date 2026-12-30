@@ -38,15 +38,25 @@ struct ZoomSegment: Identifiable, Equatable {
     }
 }
 
+/// A stretch of the recording that plays faster.
+struct SpeedSpan: Identifiable, Equatable {
+    var id = UUID()
+    var start: Double
+    var end: Double
+    var speed: Double
+}
+
 /// Everything the editor changes, as saved in the sidecar's "edits".
 struct VideoEdits: Equatable {
     var trim: Span
     var splits: [Double] = []         // cut points; the pieces between them can be deleted
     var removed: [Span] = []          // deleted pieces (rippled out of the timeline)
     var segments: [ZoomSegment]?      // nil: the automatic ones
-    var speedIdle = false
-    var speedFactor = 4.0
-    var idleOff: [Double] = []        // starts of idle stretches left at normal speed
+    var speedIdle = false             // detect idle stretches and speed them up
+    var speedFactor = 4.0             // their speed, and a new speed-up's
+    var idleMin = 1.5                 // seconds of stillness that count as idle
+    var idleOff: [Double] = []        // starts of idle stretches left at normal speed (older sidecars)
+    var speeds: [SpeedSpan]?          // nil: the automatic ones (from idle stretches)
 
     init(duration: Double) { trim = Span(a: 0, b: duration) }
 
@@ -69,6 +79,12 @@ struct VideoEdits: Equatable {
         speedIdle = (dict["speedIdle"] as? Bool) ?? false
         speedFactor = (dict["speedFactor"] as? NSNumber)?.doubleValue ?? 4
         idleOff = (dict["idleOff"] as? [NSNumber])?.map(\.doubleValue) ?? []
+        idleMin = ((dict["idleMin"] as? NSNumber)?.doubleValue ?? 1.5).clamped(0.5, 10)
+        if let sp = dict["speeds"] as? [[NSNumber]] {
+            speeds = sp.filter { $0.count == 3 }.map {
+                SpeedSpan(start: $0[0].doubleValue, end: $0[1].doubleValue, speed: $0[2].doubleValue.clamped(1, 16))
+            }
+        }
     }
 
     var dict: [String: Any] {
@@ -76,7 +92,9 @@ struct VideoEdits: Equatable {
         var d: [String: Any] = [
             "v": 1, "trim": [r(trim.a), r(trim.b)], "splits": splits.map(r), "removed": removed.map { [r($0.a), r($0.b)] },
             "speedIdle": speedIdle, "speedFactor": speedFactor, "idleOff": idleOff.map(r),
+            "idleMin": r(idleMin),
         ]
+        if let speeds { d["speeds"] = speeds.map { [r($0.start), r($0.end), r($0.speed)] as [Double] } }
         if let segments {
             d["segments"] = segments.map { [r($0.start), r($0.end), r($0.zoom), r($0.wireFocus.0), r($0.wireFocus.1)] as [Double] }
         }
@@ -87,6 +105,7 @@ struct VideoEdits: Equatable {
 enum VideoSelection: Equatable {
     case none
     case segment(UUID)
+    case speed(UUID)
     case piece(Double)  // the piece starting at this source time
 }
 
@@ -114,6 +133,8 @@ final class VideoModel: ObservableObject {
     @Published var selection = VideoSelection.none
     @Published private(set) var autoSegments: [ZoomSegment] = []
     @Published private(set) var idle: [Span] = []
+    @Published private(set) var autoSpeeds: [SpeedSpan] = []
+    private var idleMinLoaded = 0.0
     @Published private(set) var thumbnails: [CGImage?] = []
     let clock = PlayClock()
     var playhead: Double { clock.source }
@@ -148,7 +169,7 @@ final class VideoModel: ObservableObject {
         let d = max(asset.duration.seconds, 0.1)  // loaded by MSOpenRecordingAsset
         duration = d
         edits = (recording.edits as? [String: Any]).map { VideoEdits(dict: $0, duration: d) } ?? VideoEdits(duration: d)
-        idle = Self.spans(MSIdleRanges(recording, duration, 1.5))
+        refreshAutoSpeeds()  // detects the idle stretches
         autoSegments = Self.segments(MSAutoSegments(recording, style, duration))
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
             MainActor.assumeIsolated { self?.tick(t) }
@@ -254,31 +275,42 @@ final class VideoModel: ObservableObject {
     var segments: [ZoomSegment] { edits.segments ?? autoSegments }
     var segmentsEdited: Bool { edits.segments != nil }
 
-    /// Idle stretches inside what's kept, and whether each plays faster.
-    var idleSpans: [(span: Span, on: Bool)] {
-        idle.compactMap { s in
-            let k = Span(a: max(s.a, edits.trim.a), b: min(s.b, edits.trim.b))
-            guard edits.speedIdle, k.length > 0.3, pieces.contains(where: { $0.contains((k.a + k.b) / 2) }) else { return nil }
-            return (k, !edits.idleOff.contains { abs($0 - s.a) < 0.01 })
+    /// The speed-ups: the editor's own, or the idle stretches (re-detected when the threshold changes).
+    var speedSpans: [SpeedSpan] { edits.speeds ?? autoSpeeds }
+    var speedsEdited: Bool { edits.speeds != nil }
+
+    private func refreshAutoSpeeds() {
+        if idleMinLoaded != edits.idleMin {
+            idleMinLoaded = edits.idleMin
+            idle = Self.spans(MSIdleRanges(recording, duration, edits.idleMin))
         }
+        var out: [SpeedSpan] = []
+        if edits.speedIdle {
+            for s in idle where s.length > 0.3 && !edits.idleOff.contains(where: { abs($0 - s.a) < 0.01 }) {
+                out.append(SpeedSpan(start: s.a, end: s.b, speed: edits.speedFactor))
+            }
+        }
+        // Keep the ids, so a selected automatic speed-up stays selected.
+        for i in out.indices where i < autoSpeeds.count { out[i].id = autoSpeeds[i].id }
+        if out != autoSpeeds { autoSpeeds = out }
     }
 
     /// What plays: source start, end, speed per section, in order.
     var sections: [(Double, Double, Double)] {
         var out: [(Double, Double, Double)] = []
-        let fast = idleSpans.filter(\.on).map(\.span)
+        let fast = speedSpans.filter { $0.end - $0.start > 0.02 && $0.speed > 1.001 }.sorted { $0.start < $1.start }
         for p in pieces {
             let k = Span(a: max(p.a, edits.trim.a), b: min(p.b, edits.trim.b))
             guard k.length > 0.02 else { continue }
             var t = k.a
-            for f in fast where f.b > t && f.a < k.b {
-                if f.a > t { out.append((t, f.a, 1)) }
-                out.append((max(t, f.a), min(f.b, k.b), edits.speedFactor))
-                t = min(f.b, k.b)
+            for f in fast where f.end > t && f.start < k.b {
+                if f.start > t { out.append((t, f.start, 1)) }
+                out.append((max(t, f.start), min(f.end, k.b), f.speed))
+                t = min(f.end, k.b)
             }
             if k.b - t > 0.02 { out.append((t, k.b, 1)) }
         }
-        return out
+        return out.filter { $0.1 - $0.0 > 0.001 }
     }
 
     // ---- Changing things ----
@@ -321,7 +353,9 @@ final class VideoModel: ObservableObject {
 
     private func set(_ e: VideoEdits, rebuildMovie: Bool) {
         edits = e
+        refreshAutoSpeeds()
         if case .segment(let id) = selection, !segments.contains(where: { $0.id == id }) { selection = .none }
+        if case .speed(let id) = selection, !speedSpans.contains(where: { $0.id == id }) { selection = .none }
         if case .piece(let a) = selection, !pieces.contains(where: { abs($0.a - a) < 0.0001 }) { selection = .none }
         if rebuildMovie { rebuild() } else { restyle() }
         scheduleSave()
@@ -387,6 +421,9 @@ final class VideoModel: ObservableObject {
         case .segment(let id):
             editSegments("Delete Zoom") { $0.removeAll { $0.id == id } }
             selection = .none
+        case .speed(let id):
+            editSpeeds("Delete Speed-Up") { $0.removeAll { $0.id == id } }
+            selection = .none
         case .piece:
             guard let p = selectedPiece, pieces.count > 1 else { NSSound.beep(); return }
             change("Delete") { $0.removed.append(p) }
@@ -396,16 +433,59 @@ final class VideoModel: ObservableObject {
         }
     }
 
-    func setIdle(_ s: Span, on: Bool) {
-        // Idle stretches are named by their start in the planner's output.
-        guard let orig = idle.first(where: { $0.a <= s.a + 0.01 && $0.b >= s.b - 0.01 }) else { return }
-        change(on ? "Speed Up" : "Normal Speed") { e in
-            e.idleOff.removeAll { abs($0 - orig.a) < 0.01 }
-            if !on { e.idleOff.append(orig.a) }
+    // ---- Speed-ups ----
+
+    /// Speed-ups as the editor's own (the first edit freezes the automatic ones).
+    func editSpeeds(_ name: String, _ f: (inout [SpeedSpan]) -> Void) {
+        let auto = autoSpeeds
+        change(name) { e in
+            var s = e.speeds ?? auto
+            f(&s)
+            e.speeds = s.sorted { $0.start < $1.start }
         }
     }
 
-    func setSpeedIdle(_ on: Bool) { change(on ? "Speed Up Idle" : "Normal Speed") { $0.speedIdle = on } }
+    /// A drag in progress: the timeline follows, the movie rebuilds on `commit`.
+    func liveSpeeds(_ f: (inout [SpeedSpan]) -> Void) {
+        let auto = autoSpeeds
+        live { e in
+            var s = e.speeds ?? auto
+            f(&s)
+            e.speeds = s
+        }
+    }
+
+    var selectedSpeed: SpeedSpan? {
+        if case .speed(let id) = selection { return speedSpans.first { $0.id == id } }
+        return nil
+    }
+
+    /// A new speed-up around `t`: up to 2 s between its neighbors, at the default speed.
+    func addSpeed(at t: Double) {
+        let ss = speedSpans
+        let lo = max(edits.trim.a, ss.filter { $0.end <= t + 0.001 }.map(\.end).max() ?? 0)
+        let hi = min(edits.trim.b, ss.filter { $0.start >= t - 0.001 }.map(\.start).min() ?? duration)
+        guard !ss.contains(where: { t > $0.start && t < $0.end }), hi - lo >= 0.4 else { NSSound.beep(); return }
+        let len = min(2, hi - lo)
+        let a = min(max(t - len / 2, lo), hi - len)
+        let s = SpeedSpan(start: a, end: a + len, speed: max(1.5, edits.speedFactor))
+        editSpeeds("Add Speed-Up") { $0.append(s) }
+        selection = .speed(s.id)
+    }
+
+    func setSpeed(_ id: UUID, _ speed: Double) {
+        editSpeeds("Speed") { s in if let i = s.firstIndex(where: { $0.id == id }) { s[i].speed = speed } }
+    }
+
+    func resetSpeeds() {
+        change("Reset Speed-Ups") { $0.speeds = nil }
+        selection = .none
+    }
+
+    /// Detection settings re-detect, replacing hand edits (undoably).
+    func setSpeedIdle(_ on: Bool) { change(on ? "Speed Up Idle" : "Normal Speed") { $0.speedIdle = on; $0.speeds = nil } }
+    func setIdleMin(_ s: Double) { change("Idle Threshold") { $0.idleMin = s; $0.speeds = nil } }
+    /// The automatic speed-ups' speed (and a new one's); hand-edited ones keep their own.
     func setSpeedFactor(_ f: Double) { change("Speed") { $0.speedFactor = f } }
 
     // ---- Playback ----
@@ -693,6 +773,7 @@ struct VideoEditorView: View {
                 Button("Previous Frame") { v.step(-1) }.keyboardShortcut(.leftArrow, modifiers: [])
                 Button("Next Frame") { v.step(1) }.keyboardShortcut(.rightArrow, modifiers: [])
                 Button("Add Zoom") { v.addSegment(at: v.playhead) }.keyboardShortcut("z", modifiers: [])
+                Button("Add Speed-Up") { v.addSpeed(at: v.playhead) }.keyboardShortcut("f", modifiers: [])
                 Button("Deselect") { v.pickingFocus = false; v.selection = .none }.keyboardShortcut(.escape, modifiers: [])
                 Button("Zoom In") { v.timelineZoom = min(v.timelineZoom * 1.5, v.maxTimelineZoom) }.keyboardShortcut("=")
                 Button("Zoom In") { v.timelineZoom = min(v.timelineZoom * 1.5, v.maxTimelineZoom) }.keyboardShortcut("+")
@@ -875,29 +956,51 @@ struct VideoInspector: View {
                  : (v.pickingFocus ? "Click the video where this zoom should look." : "Follow tracks clicks, the caret and the cursor; Hold stays where the first click landed; Pick Point holds a spot you choose."))
         }
         Section {
-            Toggle(isOn: Binding(get: { v.edits.speedIdle }, set: { v.setSpeedIdle($0) })) {
-                Text("Speed up idle moments")
-                Text(v.idle.isEmpty ? "No idle stretches in this recording" : "\(v.idle.count) stretch\(v.idle.count == 1 ? "" : "es") without clicks, typing or movement")
-            }
-            .disabled(v.idle.isEmpty)
-            if v.edits.speedIdle {
-                Picker("Speed", selection: Binding(get: { v.edits.speedFactor }, set: { v.setSpeedFactor($0) })) {
-                    Text("2×").tag(2.0)
-                    Text("4×").tag(4.0)
-                    Text("8×").tag(8.0)
+            if let sp = v.selectedSpeed {
+                Picker("Speed", selection: Binding(get: { sp.speed }, set: { v.setSpeed(sp.id, $0) })) {
+                    ForEach(Self.speeds(including: sp.speed), id: \.self) { Text(Self.label($0)).tag($0) }
                 }
-                .pickerStyle(.segmented)
+                LabeledContent("Time") {
+                    Text("\(timecode(v.visible(sp.start))) – \(timecode(v.visible(sp.end)))").monospacedDigit().foregroundStyle(.secondary)
+                }
+                HStack {
+                    Spacer()
+                    Button("Delete Speed-Up", role: .destructive) { v.deleteSelection() }
+                }
+            } else {
+                Toggle(isOn: Binding(get: { v.edits.speedIdle }, set: { v.setSpeedIdle($0) })) {
+                    Text("Speed up idle moments")
+                    Text(v.idle.isEmpty ? "No idle stretches at this threshold" : "\(v.idle.count) stretch\(v.idle.count == 1 ? "" : "es") without clicks, typing or movement")
+                }
+                if v.edits.speedIdle {
+                    Picker("Speed", selection: Binding(get: { v.edits.speedFactor }, set: { v.setSpeedFactor($0) })) {
+                        ForEach(Self.speeds(including: v.edits.speedFactor), id: \.self) { Text(Self.label($0)).tag($0) }
+                    }
+                    Slider(value: Binding(get: { v.edits.idleMin }, set: { v.setIdleMin(($0 * 2).rounded() / 2) }), in: 0.5...6, step: 0.5) {
+                        Text("Idle after")
+                    } minimumValueLabel: { Text("0.5s") } maximumValueLabel: { Text("6s") }
+                }
+            }
+            LabeledContent(v.speedsEdited ? "Edited by hand" : "From idle stretches") {
+                Button("Reset to Auto") { v.resetSpeeds() }.disabled(!v.speedsEdited)
             }
             LabeledContent("Length") {
                 Text("\(timecode(v.outputDuration)) of \(timecode(v.duration))").monospacedDigit().foregroundStyle(.secondary)
             }
         } header: {
-            Text("Timing")
+            Text(v.selectedSpeed == nil ? "Timing" : "Speed-up")
         } footer: {
-            Text("Drag the ends of the clip to trim. S splits at the playhead; select a piece and press ⌫ to cut it."
-                 + (v.edits.speedIdle ? " Click a stretch's speed badge to keep it at normal speed." : ""))
+            Text(v.selectedSpeed != nil
+                 ? "Drag the speed-up to move it, its ends to resize. ⌫ deletes it."
+                 : "Drag the ends of the clip to trim. S splits at the playhead; select a piece and press ⌫ to cut it. "
+                   + "Double-click the speed track (or press F) to add a speed-up; drag one to move or resize it."
+                   + (v.speedsEdited ? " Changing the idle settings re-detects and replaces your edits." : ""))
         }
     }
+
+    static let presets: [Double] = [1.5, 2, 3, 4, 6, 8, 12, 16]
+    static func speeds(including s: Double) -> [Double] { presets.contains(s) ? presets : (presets + [s]).sorted() }
+    static func label(_ s: Double) -> String { s == s.rounded() ? "\(Int(s))×" : String(format: "%g×", s) }
 }
 
 func timecode(_ t: Double) -> String {
@@ -975,10 +1078,11 @@ public func MSUISelftestVideoWindow(_ dir: NSString, _ movie: NSURL) -> Int32 {
         guard abs(v.outputDuration - 4.4) < 0.02 else { return fail("redo: \(v.outputDuration)s") }
         // One stretch back to normal speed: 2.1 s of idle at 4x -> 1x (2.9-5.0 minus the cut 1-2 doesn't touch it).
         // The first idle stretch (2.9-6.65, minus the 5-6 cut: 2.75 s) back to normal speed.
-        if let first = v.idleSpans.first { v.setIdle(first.span, on: false) }
+        if let first = v.speedSpans.first { v.selection = .speed(first.id); v.deleteSelection() }
+        guard v.speedsEdited else { return fail("speed-up delete didn't freeze the automatic ones") }
         let expected = v.sections.reduce(0) { $0 + ($1.1 - $1.0) / $1.2 }
         guard v.outputDuration - 4.4 > 2.75 * 0.75 - 0.05, abs(v.outputDuration - expected) < 0.005 else {
-            return fail("idle off: \(v.outputDuration)s, expected \(expected): \(v.sections)")
+            return fail("speed-up removed: \(v.outputDuration)s, expected \(expected): \(v.sections)")
         }
         // Saved and read back.
         v.saveNow()
@@ -996,7 +1100,7 @@ public func MSUISelftestVideoWindow(_ dir: NSString, _ movie: NSURL) -> Int32 {
             v.seek(source: (s.start + s.end) / 2)
         }
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 1.0))
-        print("timeline window: \(v.pieces.count) pieces, \(v.segments.count) zooms, \(v.idleSpans.filter(\.on).count) sped up, output \(String(format: "%.2f", v.outputDuration))s")
+        print("timeline window: \(v.pieces.count) pieces, \(v.segments.count) zooms, \(v.speedSpans.count) sped up, output \(String(format: "%.2f", v.outputDuration))s")
         var done = false
         Task { @MainActor in
             if let img = await captureWindow(w) {
