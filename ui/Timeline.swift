@@ -437,7 +437,7 @@ struct ZoomPill: View {
     var body: some View {
         let tint = Color(red: 0.45, green: 0.36, blue: 0.95)
         HStack(spacing: 3) {
-            if width > 44 { Image(systemName: segment.focus == nil ? "plus.magnifyingglass" : "scope") }
+            if width > 44 { Image(systemName: segment.focus != nil ? "scope" : (segment.hold ? "pin.fill" : "plus.magnifyingglass")) }
             if width > 70 { Text(String(format: "%.1f×", segment.zoom)).monospacedDigit() }
         }
         .font(.system(size: 10.5, weight: .semibold))

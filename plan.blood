@@ -8,13 +8,16 @@ namespace myscreen.plan
 //   frames, stride FRAME_STRIDE: cam_x, cam_y (viewport center, 0..1), zoom (>= 1),
 //                                cur_x, cur_y (0..1), click (0..1 pulse), cursor_alpha (0..1),
 //                                motion (camera speed, about viewport widths per second)
-//   segments, stride SEGMENT_STRIDE: start, end, zoom, fx, fy (fx < 0: follow clicks/caret)
+//   segments, stride SEGMENT_STRIDE: start, end, zoom, fx, fy (fx >= 0: pinned focus;
+//                                    fx = HOLD: stay on the segment's first click/caret; else follow clicks/caret)
 //   settings: duration, fps, zoom, auto_zoom, smooth_cursor, [camera_speed, hold, type_zoom,
 //             hide_idle_cursor, idle_cursor_seconds] (append-only; missing ones take defaults)
 
 pub const EVENT_STRIDE: u64 = 4
 pub const FRAME_STRIDE: u64 = 8
 pub const SEGMENT_STRIDE: u64 = 5
+/// A segment's fx (and fy) when it holds still on its first click (or caret) instead of following.
+pub const HOLD: f64 = -2.0
 
 /// How the planner should move the camera.
 @derive(Copy)
@@ -35,8 +38,8 @@ pub struct Options {
     idle_cursor_seconds: f64 = 2.0
 }
 
-/// A stretch of time the camera spends zoomed in, toward `fx, fy` (normalized) or, when `fx < 0`,
-/// toward the clicks and the caret.
+/// A stretch of time the camera spends zoomed in, toward `fx, fy` (normalized), or, when `fx == HOLD`,
+/// toward its first click or caret (and then stays there), or else (`fx < 0`) following the clicks and the caret.
 @derive(Copy)
 pub struct Segment {
     start: f64
@@ -225,6 +228,20 @@ priv fn segment_at(segs: [Segment], t: f64) -> u64 {
     segs.len()
 }
 
+/// Whether `s` stays on its first click instead of following.
+priv fn Segment.holds(s: Segment) -> bool { s.fx < -1.5 && s.fx > -2.5 }
+
+/// Where a holding segment looks: its first click (or caret keystroke, when `typing`), or, without
+/// one, where the cursor was when it began (`track` is the cursor track).
+priv fn hold_point(events: [f64], track: [f64], s: Segment, typing: bool) -> (f64, f64) {
+    for i in 0..event_count(events) {
+        let t = ev_t(events, i)
+        if t > s.end { break }
+        if t >= s.start && is_focus(events, i, typing) { return (ev_x(events, i), ev_y(events, i)) }
+    }
+    cursor_at(track, s.start, mut 0)
+}
+
 /// The events that say where the cursor is (a caret keystroke's x, y is the caret, not the cursor).
 priv fn cursor_track(events: [f64]) -> Vec<f64> {
     let out: Vec<f64> = []
@@ -316,6 +333,8 @@ pub fn plan_with(events: [f64], o: Options, segs: [Segment], mut out: [f64]) {
     let goal_x = 0.5
     let goal_y = 0.5
     let goal_focus = none
+    // The holding segment whose point the goal is on (segs.len() when none).
+    let held = segs.len()
     let px = Spring { x: start.0, v: 0.0 }
     let py = Spring { x: start.1, v: 0.0 }
     let search: u64 = 0
@@ -359,6 +378,14 @@ pub fn plan_with(events: [f64], o: Options, segs: [Segment], mut out: [f64]) {
                 goal_x = s.fx
                 goal_y = s.fy
                 goal_focus = none
+            } else if s.holds() {
+                if held != si {
+                    held = si
+                    let h = hold_point(events, track.view_of(), s, o.type_zoom)
+                    goal_x = h.0
+                    goal_y = h.1
+                    goal_focus = none
+                }
             } else {
                 let vx = view_center(goal_x, seg_zoom, 1.0)
                 let vy = view_center(goal_y, seg_zoom, 1.0)

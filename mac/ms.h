@@ -27,7 +27,8 @@ int32_t MSCoreLayout(double src_w, double src_h, double padding, double aspect, 
 #define MS_EVENT_STRIDE 4
 // Frame: cam_x, cam_y, zoom, cur_x, cur_y, click_pulse, cursor_alpha, motion (viewport widths/s).
 #define MS_FRAME_STRIDE 8
-// Zoom segment: start, end, zoom, fx, fy (fx < 0: follow clicks/caret; else pinned focus, normalized).
+// Zoom segment: start, end, zoom, fx, fy (fx >= 0: pinned focus, normalized; fx = -2: hold on the
+// segment's first click/caret; other fx < 0: follow clicks/caret).
 #define MS_SEGMENT_STRIDE 5
 #define MS_FPS 60.0
 

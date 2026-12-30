@@ -258,6 +258,28 @@ test "a pinned segment zooms on its point with its own zoom" {
     for f in 0..frame_count(o) { assert out[f * FRAME_STRIDE + 2] == 1.0 }
 }
 
+test "a holding segment stays on its first click while the cursor and later clicks move away" {
+    let ev: Vec<f64> = [0.0, 0.2, 0.2, 0.0, 1.0, 0.2, 0.2, 1.0, 2.0, 0.9, 0.9, 0.0, 3.0, 0.9, 0.9, 1.0]
+    let o = opts(7.0)
+    let hold: Vec<Segment> = [Segment { start: 0.5, end: 5.0, zoom: 2.0, fx: HOLD, fy: HOLD }]
+    let out: Vec<f64> = Vec.filled(frame_count(o) * FRAME_STRIDE, 0.0)
+    plan_with(ev.view_of(), o, hold.view_of(), mut out)
+    assert at(out, 4.5, 2) > 1.9
+    assert at(out, 4.5, 0) < 0.4
+    assert at(out, 4.5, 1) < 0.4
+    // The same segment following the clicks ends up on the second one.
+    let follow: Vec<Segment> = [Segment { start: 0.5, end: 5.0, zoom: 2.0 }]
+    plan_with(ev.view_of(), o, follow.view_of(), mut out)
+    assert at(out, 4.5, 0) > 0.6
+    // Without a click inside, it holds where the cursor was when it began.
+    let late: Vec<Segment> = [Segment { start: 2.5, end: 2.9, zoom: 2.0, fx: HOLD, fy: HOLD }]
+    let flat: Vec<f64> = Vec.filled(SEGMENT_STRIDE, 0.0)
+    write_segments(late.view_of(), mut flat)
+    let back = read_segments(flat.view_of())
+    assert back[0].fx == HOLD && back[0].fy == HOLD
+    assert hold_point(ev.view_of(), ev.view_of(), late[0], true).0 == 0.9
+}
+
 test "idle ranges find the still stretches, trimmed at both ends" {
     let ev: Vec<f64> = []
     for i in 0..81 {

@@ -18,7 +18,24 @@ struct ZoomSegment: Identifiable, Equatable {
     var start: Double
     var end: Double
     var zoom: Double
-    var focus: CGPoint?  // nil: follow clicks and the caret; else pinned (normalized, top-left origin)
+    var focus: CGPoint?  // nil: follow clicks and the caret (or hold); else pinned (normalized, top-left origin)
+    var hold = false     // with no focus: stay where the segment's first click (or caret) was instead of following
+
+    /// fx, fy as the planner reads them: a pinned point, -2 (hold) or -1 (follow).
+    static let holdMark = -2.0
+    var wireFocus: (Double, Double) {
+        if let f = focus { return (Double(f.x), Double(f.y)) }
+        return hold ? (Self.holdMark, Self.holdMark) : (-1, -1)
+    }
+
+    init(start: Double, end: Double, zoom: Double, focus: CGPoint?, hold: Bool = false) {
+        self.start = start; self.end = end; self.zoom = zoom; self.focus = focus; self.hold = hold
+    }
+
+    init(start: Double, end: Double, zoom: Double, fx: Double, fy: Double) {
+        self.init(start: start, end: end, zoom: zoom, focus: fx < 0 ? nil : CGPoint(x: fx, y: fy),
+                  hold: fx < -1.5 && fx > -2.5)
+    }
 }
 
 /// Everything the editor changes, as saved in the sidecar's "edits".
@@ -46,7 +63,7 @@ struct VideoEdits: Equatable {
         if let segs = dict["segments"] as? [[NSNumber]] {
             segments = segs.filter { $0.count == 5 }.map {
                 ZoomSegment(start: $0[0].doubleValue, end: $0[1].doubleValue, zoom: $0[2].doubleValue,
-                            focus: $0[3].doubleValue < 0 ? nil : CGPoint(x: $0[3].doubleValue, y: $0[4].doubleValue))
+                            fx: $0[3].doubleValue, fy: $0[4].doubleValue)
             }
         }
         speedIdle = (dict["speedIdle"] as? Bool) ?? false
@@ -61,7 +78,7 @@ struct VideoEdits: Equatable {
             "speedIdle": speedIdle, "speedFactor": speedFactor, "idleOff": idleOff.map(r),
         ]
         if let segments {
-            d["segments"] = segments.map { [r($0.start), r($0.end), r($0.zoom), $0.focus.map { r(Double($0.x)) } ?? -1.0, $0.focus.map { r(Double($0.y)) } ?? -1.0] as [Double] }
+            d["segments"] = segments.map { [r($0.start), r($0.end), r($0.zoom), r($0.wireFocus.0), r($0.wireFocus.1)] as [Double] }
         }
         return d
     }
@@ -192,7 +209,7 @@ final class VideoModel: ObservableObject {
         d.withUnsafeBytes { raw in
             let p = raw.bindMemory(to: Double.self), k = Int(MS_SEGMENT_STRIDE)
             return stride(from: 0, to: p.count - k + 1, by: k).map {
-                ZoomSegment(start: p[$0], end: p[$0 + 1], zoom: p[$0 + 2], focus: p[$0 + 3] < 0 ? nil : CGPoint(x: p[$0 + 3], y: p[$0 + 4]))
+                ZoomSegment(start: p[$0], end: p[$0 + 1], zoom: p[$0 + 2], fx: p[$0 + 3], fy: p[$0 + 4])
             }
         }
     }
@@ -449,7 +466,7 @@ final class VideoModel: ObservableObject {
         guard let segs = edits.segments else { return nil }
         var d = Data()
         for s in segs.sorted(by: { $0.start < $1.start }) {
-            for v: Double in [s.start, s.end, s.zoom, s.focus.map { Double($0.x) } ?? -1, s.focus.map { Double($0.y) } ?? -1] {
+            for v: Double in [s.start, s.end, s.zoom, s.wireFocus.0, s.wireFocus.1] {
                 withUnsafeBytes(of: v) { d.append(contentsOf: $0) }
             }
         }
@@ -811,17 +828,20 @@ struct VideoInspector: View {
                        }) {
                     Text("Zoom")
                 }
-                Picker("Focus", selection: Binding(get: { seg.focus == nil && !v.pickingFocus ? 0 : 1 }, set: { k in
-                    if k == 0 {
+                Picker("Focus", selection: Binding(get: { seg.focus != nil || v.pickingFocus ? 2 : (seg.hold ? 1 : 0) }, set: { k in
+                    if k < 2 {
                         v.pickingFocus = false
-                        v.editSegments("Auto Focus") { s in if let i = s.firstIndex(where: { $0.id == seg.id }) { s[i].focus = nil } }
+                        v.editSegments(k == 0 ? "Follow Focus" : "Hold Focus") { s in
+                            if let i = s.firstIndex(where: { $0.id == seg.id }) { s[i].focus = nil; s[i].hold = k == 1 }
+                        }
                     } else {
                         if v.playhead < seg.start || v.playhead > seg.end { v.seek(source: (seg.start + seg.end) / 2) }
                         v.pickingFocus = true
                     }
                 })) {
-                    Text("Auto").tag(0)
-                    Text("Pick Point").tag(1)
+                    Text("Follow").tag(0)
+                    Text("Hold").tag(1)
+                    Text("Pick Point").tag(2)
                 }
                 .pickerStyle(.segmented)
                 if seg.focus != nil || v.pickingFocus {
@@ -852,7 +872,7 @@ struct VideoInspector: View {
         } footer: {
             Text(v.selectedSegment == nil
                  ? "Drag a zoom on the timeline to move it, its ends to resize. Double-click the zoom track (or press Z) to add one."
-                 : (v.pickingFocus ? "Click the video where this zoom should look." : "Auto follows clicks and the caret; Pick Point holds one spot."))
+                 : (v.pickingFocus ? "Click the video where this zoom should look." : "Follow tracks clicks, the caret and the cursor; Hold stays where the first click landed; Pick Point holds a spot you choose."))
         }
         Section {
             Toggle(isOn: Binding(get: { v.edits.speedIdle }, set: { v.setSpeedIdle($0) })) {
