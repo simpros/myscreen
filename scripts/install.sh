@@ -17,9 +17,18 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 ./scripts/bundle.sh
 
-if pgrep -xq MyScreen; then
-    osascript -e 'quit app id "app.myscreen"' 2>/dev/null || pkill -x MyScreen || true
-    while pgrep -xq MyScreen; do sleep 0.2; done
+# Only the app itself: agent sessions run `MyScreen --mcp` under the same name and keep going.
+APP_PROC='MyScreen\.app/Contents/MacOS/MyScreen$'
+if pgrep -fq "$APP_PROC"; then
+    osascript -e 'quit app id "app.myscreen"' 2>/dev/null || pkill -f "$APP_PROC" || true
+    # It can ignore the quit (e.g. with agents connected): give it 5 s, then force it.
+    i=0
+    while pgrep -fq "$APP_PROC"; do
+        i=$((i + 1))
+        [ "$i" -eq 25 ] && pkill -f "$APP_PROC"
+        [ "$i" -eq 50 ] && pkill -9 -f "$APP_PROC"
+        sleep 0.2
+    done
 fi
 
 rm -rf "$DEST"
