@@ -18,6 +18,16 @@ Polished screenshots and screen recordings for macOS, for showing new features t
 
 Press **⇧⌘6** anywhere to open the capture bar, or to stop a recording. In Settings (⌘,) you can record any shortcut, add direct ones (screenshot an area, window or the screen; record an area or the screen), and set launch at login, the countdown, and what happens after a screenshot (open the editor, copy, or save). **Save as Default** in the editor makes the current look the starting point for new captures. Raw recordings go to `~/Movies/MyScreen` (also changeable in Settings), each with a `.myscreen.json` cursor track, so you can reopen them and restyle later.
 
+## Agents (MCP)
+
+AI agents can edit your recordings through MCP. Turn on **Settings › Agents › Allow agents to edit recordings**. The pane shows the command and setup snippets for Claude Code, Claude Desktop, Cursor and OpenCode. For example:
+
+```sh
+claude mcp add myscreen -- /Applications/MyScreen.app/Contents/MacOS/MyScreen --mcp
+```
+
+The tools: `list_recordings`, `get_recording` (the edits, plus what happens in the recording: clicks, typing with the typed text, idle stretches), `render_frames` (styled frames of the edited video, so the agent can look at its work), `trim`, `cut` / `restore`, zoom segments (`set_zooms`, `add_zoom`, `update_zoom`, `delete_zoom`, `reset_zooms`), speed-ups (`set_speedups`, `add_speedup`, `update_speedup`, `delete_speedup`, `reset_speedups`, `idle_speedup`), `undo` / `redo` and `export` (MP4 or GIF). They go through the editor's own model, so edits are checked, undoable and saved to the sidecar, just like yours. All times are seconds into the raw recording.
+
 ## Requirements
 
 - macOS 26+ on Apple Silicon
@@ -48,7 +58,10 @@ blood check && blood lint                    # before committing
 blood build myscreen.main -o build/myscreen
 ./scripts/build-ui.sh                        # build/libMyScreenUI.dylib (engine + SwiftUI)
 ./build/myscreen --selftest /tmp/ms          # render synthetic captures through the real pipeline
+MYSCREEN_AGENT=1 ./build/myscreen --mcp      # the MCP server on stdio, with agent control on
 ```
+
+`MS_SETTINGS_PANE=agents` makes `--selftest` capture that Settings pane.
 
 `MS_WINDOW_TEST=1` makes `--selftest` screenshot the frontmost window the way the picker does; it needs Screen Recording, so run it through the app: `open -W -n --env MS_WINDOW_TEST=1 ~/Applications/MyScreen.app --args --selftest /tmp/ms`.
 

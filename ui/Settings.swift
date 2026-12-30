@@ -5,7 +5,7 @@ import ServiceManagement
 import SwiftUI
 
 enum Pane: String, CaseIterable, Identifiable {
-    case general, shortcuts, screenshots, recording, about
+    case general, shortcuts, screenshots, recording, agents, about
     var id: Self { self }
     var title: String {
         switch self {
@@ -13,6 +13,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .shortcuts: "Keyboard Shortcuts"
         case .screenshots: "Screenshots"
         case .recording: "Recording"
+        case .agents: "Agents"
         case .about: "About"
         }
     }
@@ -22,6 +23,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .shortcuts: "command"
         case .screenshots: "camera.fill"
         case .recording: "video.fill"
+        case .agents: "sparkles"
         case .about: "info"
         }
     }
@@ -32,6 +34,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .shortcuts: CGSize(width: 11, height: 11)
         case .screenshots: CGSize(width: 13, height: 11)
         case .recording: CGSize(width: 14, height: 10)
+        case .agents: CGSize(width: 13, height: 13)
         case .about: CGSize(width: 6, height: 12)
         }
     }
@@ -41,6 +44,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .shortcuts: .blue
         case .screenshots: .purple
         case .recording: .red
+        case .agents: .indigo
         case .about: .gray
         }
     }
@@ -64,7 +68,8 @@ struct PaneIcon: View {
 }
 
 struct SettingsView: View {
-    @State private var pane: Pane? = .general
+    // MS_SETTINGS_PANE picks the first pane (selftest screenshots).
+    @State private var pane: Pane? = ProcessInfo.processInfo.environment["MS_SETTINGS_PANE"].flatMap(Pane.init) ?? .general
 
     var body: some View {
         NavigationSplitView {
@@ -80,6 +85,7 @@ struct SettingsView: View {
                 case .shortcuts: ShortcutsPane()
                 case .screenshots: ScreenshotsPane()
                 case .recording: RecordingPane()
+                case .agents: AgentsPane()
                 case .about: AboutPane()
                 }
             }
@@ -374,6 +380,82 @@ struct RecordingPane: View {
             if !id.wrappedValue.isEmpty && !devices.contains(where: { $0[0] == id.wrappedValue }) {
                 Text("Unavailable Device").tag(id.wrappedValue)
             }
+        }
+    }
+}
+
+struct AgentsPane: View {
+    @AppStorage(AgentPrefs.enabledKey) private var enabled = false
+    @State private var copied: String?
+
+    private var exe: String { AgentPrefs.executablePath }
+    private func quoted(_ s: String) -> String { s.contains(" ") ? "\"\(s)\"" : s }
+    private var claudeCode: String { "claude mcp add myscreen -- \(quoted(exe)) --mcp" }
+    private var genericJSON: String {
+        Agent.json(["mcpServers": ["myscreen": ["command": exe, "args": ["--mcp"]]]])
+    }
+    private var opencodeJSON: String {
+        Agent.json(["mcp": ["myscreen": ["type": "local", "command": [exe, "--mcp"], "enabled": true]]])
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: $enabled) {
+                    Text("Allow agents to edit recordings")
+                    Text("AI agents (Claude Code, OpenCode, Claude Desktop, Cursor…) can read your recordings, look at frames, trim, cut, zoom, speed up and export, through MCP.")
+                }
+            } footer: {
+                Text("Edits are saved to the recording's sidecar like your own, and can be undone. The original movie is never changed.")
+            }
+            if enabled {
+                Section {
+                    LabeledContent("Command") {
+                        Text("\(quoted(exe)) --mcp")
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .truncationMode(.middle)
+                            .lineLimit(1)
+                    }
+                    LabeledContent("Transport") { Text("stdio").foregroundStyle(.secondary) }
+                } header: {
+                    Text("Connection")
+                } footer: {
+                    Text("Add MyScreen to your agent as a local (stdio) MCP server with this command.")
+                }
+                Section {
+                    snippet("Claude Code", "Run in Terminal", claudeCode)
+                    snippet("Claude Desktop, Cursor", "Add to the mcpServers config", genericJSON)
+                    snippet("OpenCode", "Add to opencode.json", opencodeJSON)
+                } header: {
+                    Text("Set up")
+                }
+            }
+        }
+    }
+
+    private func snippet(_ title: String, _ hint: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                    Text(hint).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(copied == title ? "Copied" : "Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    copied = title
+                }
+            }
+            Text(text)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .lineLimit(3)
+                .truncationMode(.middle)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
     }
 }
