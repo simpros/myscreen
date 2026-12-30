@@ -51,6 +51,18 @@ static void with_own_apps(SCShareableContent *content, void (^body)(NSArray<SCRu
         }];
 }
 
+/// MyScreen's normal windows (the editor, Settings) on screen now. Screen and area captures keep
+/// these, so MyScreen can record itself; floating chrome (HUD, countdown, camera bubble, picker)
+/// sits above layer 0 and stays out. sharingType = .none alone doesn't hide it from ScreenCaptureKit.
+static NSArray<SCWindow *> *own_normal_windows(SCShareableContent *content) {
+    pid_t me = NSProcessInfo.processInfo.processIdentifier;
+    NSMutableArray *out = [NSMutableArray array];
+    for (SCWindow *w in content.windows) {
+        if (w.owningApplication.processID == me && w.windowLayer == 0 && w.onScreen) [out addObject:w];
+    }
+    return out;
+}
+
 static void with_content(void (^body)(SCShareableContent *content)) {
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
         completionHandler:^(SCShareableContent *content, NSError *error) {
@@ -74,9 +86,8 @@ static SCDisplay *sc_display(SCShareableContent *content, NSScreen *screen) {
 /// The normal windows of other apps, front to back (the window server's order; SCShareableContent's isn't).
 static NSArray<SCWindow *> *windows_front_to_back(SCShareableContent *content) {
     NSMutableDictionary<NSNumber *, SCWindow *> *byID = [NSMutableDictionary dictionary];
-    pid_t me = NSProcessInfo.processInfo.processIdentifier;
     for (SCWindow *w in content.windows) {
-        if (w.windowLayer != 0 || w.owningApplication.processID == me) continue;
+        if (w.windowLayer != 0) continue;  // MyScreen's own editor windows can be picked too
         if (w.frame.size.width < 40 || w.frame.size.height < 40) continue;
         byID[@(w.windowID)] = w;
     }
@@ -223,7 +234,8 @@ static MSPicker *g_picker;
     NSScreen *screen = self.window.screen;
     SCDisplay *d = sc_display(p.content, screen);
     MSTarget *t = [MSTarget new];
-    t.filter = [[SCContentFilter alloc] initWithDisplay:d excludingApplications:p.own exceptingWindows:@[]];
+    t.filter = [[SCContentFilter alloc] initWithDisplay:d excludingApplications:p.own
+                                     exceptingWindows:own_normal_windows(p.content)];
     NSRect sf = screen.frame;
     t.sourceRect = CGRectMake(sel.origin.x - sf.origin.x, NSMaxY(sf) - NSMaxY(sel), sel.size.width, sel.size.height);
     t.globalRect = sel;
@@ -300,7 +312,8 @@ void MSPickTarget(MSTargetKind kind, void (^done)(MSTarget *)) {
             with_own_apps(content, ^(NSArray<SCRunningApplication *> *own) {
                 MSTarget *t = [MSTarget new];
                 t.filter = [[SCContentFilter alloc] initWithDisplay:sc_display(content, s)
-                                              excludingApplications:own exceptingWindows:@[]];
+                                              excludingApplications:own
+                                                   exceptingWindows:own_normal_windows(content)];
                 t.sourceRect = CGRectNull;
                 t.globalRect = s.frame;
                 t.scale = s.backingScaleFactor;
