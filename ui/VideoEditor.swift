@@ -151,10 +151,15 @@ final class VideoModel: ObservableObject {
 
     private(set) var movie: MSEditedMovie?
     private(set) var frames = Data()
-    private var natural = CGSize(width: 1920, height: 1080)
-    private var audio: [AVAssetTrack] = []
-    private var camera: AVAssetTrack?
+    private(set) var natural = CGSize(width: 1920, height: 1080)
+    private(set) var audio: [AVAssetTrack] = []
+    private(set) var camera: AVAssetTrack?
     private var ready = false
+    /// The composition is built (edits and frames can be read and rendered).
+    var isReady: Bool { movie != nil }
+    /// Undo without a window (an agent editing headless, Agent.swift).
+    var ownUndoManager: UndoManager?
+    var undoManager: UndoManager? { window?.undoManager ?? ownUndoManager }
     private var timeObserver: Any?
     private var saveWork: DispatchWorkItem?
     private var cancel: (() -> Void)?
@@ -340,7 +345,7 @@ final class VideoModel: ObservableObject {
     }
 
     private func registerUndo(_ name: String, old: VideoEdits, rebuildMovie: Bool) {
-        guard let um = window?.undoManager else { return }
+        guard let um = undoManager else { return }
         let new = edits
         um.registerUndo(withTarget: self) { m in
             MainActor.assumeIsolated {
@@ -588,19 +593,23 @@ final class VideoModel: ObservableObject {
     func restyle() {
         if restylePending { return }
         restylePending = true
-        DispatchQueue.main.async {
-            self.restylePending = false
-            guard self.movie != nil else { return }
-            if !self.segmentsEdited {
-                // Keep the ids, so a selected automatic segment stays selected.
-                var segs = Self.segments(MSAutoSegments(self.recording, self.style, self.duration))
-                for i in segs.indices where i < self.autoSegments.count { segs[i].id = self.autoSegments[i].id }
-                self.autoSegments = segs
-            }
-            self.replan()
-            self.player.currentItem?.videoComposition = self.videoComposition(width: 1920)
-            if self.player.rate == 0 { self.seek(source: self.playhead) }
+        DispatchQueue.main.async { self.flushRestyle() }
+    }
+
+    /// Run a pending restyle now (before rendering frames from the plan).
+    func flushRestyle() {
+        guard restylePending else { return }
+        restylePending = false
+        guard movie != nil else { return }
+        if !segmentsEdited {
+            // Keep the ids, so a selected automatic segment stays selected.
+            var segs = Self.segments(MSAutoSegments(recording, style, duration))
+            for i in segs.indices where i < autoSegments.count { segs[i].id = autoSegments[i].id }
+            autoSegments = segs
         }
+        replan()
+        player.currentItem?.videoComposition = videoComposition(width: 1920)
+        if player.rate == 0 { seek(source: playhead) }
     }
 
     private func replan() {
@@ -702,6 +711,43 @@ final class VideoModel: ObservableObject {
             pb.clearContents()
             pb.writeObjects([item])
         }
+    }
+
+    /// Render the edited movie to `url` with no UI (an agent's export). `size`, `fps`: indexes as in the export panel.
+    func exportFile(_ format: VideoFormat, to url: URL, size: Int, fps: Int) async throws {
+        flushRestyle()
+        guard let movie else { throw NSError(domain: "MyScreen", code: 1, userInfo: [NSLocalizedDescriptionKey: "The recording isn't ready"]) }
+        try? FileManager.default.removeItem(at: url)
+        AppController.shared.busy += 1
+        defer { AppController.shared.busy -= 1 }
+        let vc: AVVideoComposition
+        switch format {
+        case .mp4: vc = videoComposition(width: [1920.0, 2560, 3840][min(2, max(0, size))])
+        case .gif: vc = videoComposition(width: [640.0, 960, 1280][min(2, max(0, size))], fps: [10.0, 15, 20][min(2, max(0, fps))])
+        }
+        try await withCheckedThrowingContinuation { (k: CheckedContinuation<Void, Error>) in
+            let finish: (Error?, Bool) -> Void = { e, cancelled in
+                if let e { k.resume(throwing: e) }
+                else if cancelled { k.resume(throwing: NSError(domain: "MyScreen", code: 2, userInfo: [NSLocalizedDescriptionKey: "Export cancelled"])) }
+                else { k.resume() }
+            }
+            switch format {
+            case .mp4: _ = MSExportMovie(movie, vc, url) { e, c in finish(e, c) }
+            case .gif: _ = MSExportGIF(movie, vc, url) { e, c, _ in finish(e, c) }
+            }
+        }
+    }
+
+    /// One frame of the edited movie, styled, at a recording moment (snapped into what's kept).
+    func renderFrame(source s: Double, width: Double) async throws -> CGImage {
+        flushRestyle()
+        guard let movie else { throw NSError(domain: "MyScreen", code: 1, userInfo: [NSLocalizedDescriptionKey: "The recording isn't ready"]) }
+        let gen = AVAssetImageGenerator(asset: movie.composition)
+        gen.videoComposition = videoComposition(width: width)
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        let t = min(movie.compositionTime(at: s), max(0, movie.duration - 1.0 / MS_FPS))
+        return try await gen.image(at: CMTime(seconds: t, preferredTimescale: 6000)).image
     }
 
     private func render(_ format: VideoFormat, to url: URL, size: Int, fps: Int, copying: Bool = false, done: @escaping () -> Void) {

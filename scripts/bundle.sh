@@ -47,6 +47,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHumanReadableCopyright</key><string>MyScreen</string>
     <key>NSMicrophoneUsageDescription</key><string>MyScreen records your voice with a recording when you turn on Record microphone.</string>
     <key>NSCameraUsageDescription</key><string>MyScreen records your camera alongside a recording when you turn on Camera.</string>
+    <!-- Finder "Open With": the movies AVFoundation plays. Alternate, so it doesn't take over as the default player. -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Movie</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.apple.quicktime-movie</string>
+                <string>public.mpeg-4</string>
+                <string>com.apple.m4v-video</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

@@ -33,6 +33,12 @@ void ms_app_run(void) {
     if (run) run();
 }
 
+void ms_mcp_run(void) {
+    void *h = ui_library();
+    void (*run)(void) = h ? (void (*)(void))dlsym(h, "msui_mcp_run") : NULL;
+    if (run) run();
+}
+
 int32_t ms_dev_selftest(const uint8_t *dir, size_t len) {
     void *h = ui_library();
     int32_t (*test)(const uint8_t *, size_t) = h ? (int32_t (*)(const uint8_t *, size_t))dlsym(h, "ms_dev_selftest_impl") : NULL;
