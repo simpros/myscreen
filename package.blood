@@ -4,7 +4,7 @@
 /// mac/shim.c loads at launch.
 Package {
     name: "myscreen"
-    version: "0.5.1"
+    version: "0.5.2"
     entry: "myscreen.main"
     ffi: Ffi {
         symbols: ["ms_*"]
