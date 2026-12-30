@@ -387,6 +387,7 @@ struct RecordingPane: View {
 struct AgentsPane: View {
     @AppStorage(AgentPrefs.enabledKey) private var enabled = false
     @State private var copied: String?
+    @ObservedObject private var server = AgentSocketServer.shared
 
     private var exe: String { AgentPrefs.executablePath }
     private func quoted(_ s: String) -> String { s.contains(" ") ? "\"\(s)\"" : s }
@@ -418,10 +419,20 @@ struct AgentsPane: View {
                             .lineLimit(1)
                     }
                     LabeledContent("Transport") { Text("stdio").foregroundStyle(.secondary) }
+                    LabeledContent("Status") {
+                        HStack(spacing: 6) {
+                            Circle().fill(server.listening ? (server.clients > 0 ? Color.green : Color.secondary) : Color.orange)
+                                .frame(width: 7, height: 7)
+                            Text(!server.listening ? "Not listening"
+                                 : server.clients == 0 ? "Waiting for agents"
+                                 : "\(server.clients) agent\(server.clients == 1 ? "" : "s") connected")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } header: {
                     Text("Connection")
                 } footer: {
-                    Text("Add MyScreen to your agent as a local (stdio) MCP server with this command.")
+                    Text("Add MyScreen to your agent as a local (stdio) MCP server with this command. While MyScreen runs, agents edit live in its editor: you see each change on the timeline and can undo it with ⌘Z. If MyScreen isn't running, the command starts it in the background.")
                 }
                 Section {
                     snippet("Claude Code", "Run in Terminal", claudeCode)
@@ -432,6 +443,7 @@ struct AgentsPane: View {
                 }
             }
         }
+        .onChange(of: enabled) { server.update() }
     }
 
     private func snippet(_ title: String, _ hint: String, _ text: String) -> some View {

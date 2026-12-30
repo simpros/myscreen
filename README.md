@@ -28,6 +28,8 @@ claude mcp add myscreen -- /Applications/MyScreen.app/Contents/MacOS/MyScreen --
 
 The tools: `list_recordings`, `get_recording` (the edits, plus what happens in the recording: clicks, typing with the typed text, idle stretches), `render_frames` (styled frames of the edited video, so the agent can look at its work), `trim`, `cut` / `restore`, zoom segments (`set_zooms`, `add_zoom`, `update_zoom`, `delete_zoom`, `reset_zooms`), speed-ups (`set_speedups`, `add_speedup`, `update_speedup`, `delete_speedup`, `reset_speedups`, `idle_speedup`), `undo` / `redo` and `export` (MP4 or GIF). They go through the editor's own model, so edits are checked, undoable and saved to the sidecar, just like yours. All times are seconds into the raw recording.
 
+**Live editing**: while MyScreen runs, `--mcp` connects to it (over a socket only you can open, in `~/Library/Application Support/MyScreen`), and the agent edits in the editor window: it opens the recording, and each change selects what changed, moves the playhead there and says what it did. ⌘Z undoes it like your own edits. Extra tools: `list_open`, `open_recording`, `seek`, `play`, `pause`. If MyScreen isn't running, the command starts it in the background. If it quits, the agent carries on headless.
+
 ## Requirements
 
 - macOS 26+ on Apple Silicon
@@ -61,7 +63,7 @@ blood build myscreen.main -o build/myscreen
 MYSCREEN_AGENT=1 ./build/myscreen --mcp      # the MCP server on stdio, with agent control on
 ```
 
-`MS_SETTINGS_PANE=agents` makes `--selftest` capture that Settings pane.
+`MS_SETTINGS_PANE=agents` makes `--selftest` capture that Settings pane. `MYSCREEN_AGENT_SOCKET=path` moves the live socket, so you can try a dev build next to the installed app.
 
 `MS_WINDOW_TEST=1` makes `--selftest` screenshot the frontmost window the way the picker does; it needs Screen Recording, so run it through the app: `open -W -n --env MS_WINDOW_TEST=1 ~/Applications/MyScreen.app --args --selftest /tmp/ms`.
 

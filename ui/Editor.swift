@@ -1167,6 +1167,7 @@ struct EditorView: View {
 /// Answers the Edit menu's Copy (⌘C), Undo and Redo when nothing inside the window claims them.
 final class EditorNSWindow: NSWindow {
     var onCopy: (() -> Void)?
+    weak var model: EditorModel?  // for agents finding the open editors (Agent.swift)
     @objc func copy(_ sender: Any?) { onCopy?() }
     @objc func undo(_ sender: Any?) { undoManager?.undo() }
     @objc func redo(_ sender: Any?) { undoManager?.redo() }
@@ -1191,6 +1192,7 @@ enum EditorWindow {
         host.sceneBridgingOptions = [.toolbars, .title]
         let w = EditorNSWindow(contentViewController: host)
         w.onCopy = { [weak m] in m?.copy() }
+        w.model = m
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.toolbarStyle = .unified
         w.isReleasedWhenClosed = false

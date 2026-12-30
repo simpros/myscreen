@@ -141,6 +141,17 @@ final class VideoModel: ObservableObject {
     var outputTime: Double { clock.output }
     @Published private(set) var outputDuration = 0.0
     @Published var pickingFocus = false
+    /// What an agent just did, shown over the video for a moment (Agent.swift).
+    @Published var agentNote: String?
+    private var agentNoteWork: DispatchWorkItem?
+
+    func showAgentNote(_ s: String) {
+        agentNote = s
+        agentNoteWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.agentNote = nil } }
+        agentNoteWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: w)
+    }
     @Published var timelineZoom: CGFloat = 1     // 1 fits the whole clip
     /// About 100 points per second at the most.
     var maxTimelineZoom: CGFloat { max(1, CGFloat(visibleDuration) * 100 / 900) }
@@ -870,8 +881,18 @@ struct VideoStage: View {
                         .glassEffect(.regular, in: .capsule)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 12)
+                } else if let note = v.agentNote {
+                    Label(note, systemImage: "sparkles")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .glassEffect(.regular, in: .capsule)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 12)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .allowsHitTesting(false)
                 }
             }
+            .animation(.easeOut(duration: 0.2), value: v.agentNote)
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         .frame(minHeight: 240)
@@ -1151,6 +1172,17 @@ public func MSUISelftestVideoWindow(_ dir: NSString, _ movie: NSURL) -> Int32 {
         Task { @MainActor in
             if let img = await captureWindow(w) {
                 try? MSPNGData(img).write(to: URL(fileURLWithPath: dir as String).appendingPathComponent("window-timeline.png"))
+            }
+            done = true
+        }
+        while !done { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        // What an agent's edit looks like (Agent.swift).
+        v.showAgentNote("Add Speed-Up")
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
+        done = false
+        Task { @MainActor in
+            if let img = await captureWindow(w) {
+                try? MSPNGData(img).write(to: URL(fileURLWithPath: dir as String).appendingPathComponent("window-timeline-agent.png"))
             }
             done = true
         }

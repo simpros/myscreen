@@ -300,6 +300,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
+        AgentSocketServer.shared.update()
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         setStatusRecording(false)
         MSHotkeysInstall { [weak self] action in
@@ -332,7 +333,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var idleSince: Date?
 
     private var isIdle: Bool {
-        busy == 0 && recorder == nil && windows.isEmpty
+        busy == 0 && recorder == nil && windows.isEmpty && AgentSocketServer.shared.clients == 0
             && !NSApp.windows.contains { $0.isVisible && !(NSStringFromClass(type(of: $0)).contains("StatusBar")) }
     }
 

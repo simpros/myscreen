@@ -47,6 +47,46 @@ final class HeadlessAgentHost: AgentHost {
     }
 }
 
+/// The running app: tools work on the editors the person sees, opening one when needed; undo is the window's.
+@MainActor
+final class LiveAgentHost: AgentHost {
+    static let shared = LiveAgentHost()
+    var live: Bool { true }
+    private var last: String?
+
+    static func key(_ p: String) -> String { URL(fileURLWithPath: Agent.standardPath(p)).resolvingSymlinksInPath().path }
+
+    /// Open video editors, frontmost first.
+    var editors: [EditorModel] {
+        NSApp.orderedWindows.compactMap { ($0 as? EditorNSWindow)?.model }.filter { $0.video != nil }
+    }
+
+    func model(_ path: String?) async throws -> VideoModel {
+        guard let path = path ?? last ?? editors.first?.recording?.movieURL.path else {
+            throw AgentError("No recording is open in MyScreen. Pass `path` (see list_recordings) to open one.")
+        }
+        let k = Self.key(path)
+        last = k
+        if let v = editors.first(where: { $0.recording.map { Self.key($0.movieURL.path) } == k })?.video {
+            try await Agent.waitReady(v)
+            return v
+        }
+        guard FileManager.default.fileExists(atPath: k) else { throw AgentError("No file at \(path)") }
+        guard let rec = MSRecording.loadMovie(URL(fileURLWithPath: k)) else { throw AgentError("Couldn't read \(path)") }
+        let (asset, track) = try await Agent.openAsset(rec)
+        let m = EditorModel(recording: rec, asset: asset, track: track)
+        EditorWindow.open(m)
+        m.player?.pause()
+        guard let v = m.video else { throw AgentError("Couldn't open the editor") }
+        try await Agent.waitReady(v)
+        return v
+    }
+}
+
+extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
 @MainActor
 enum Agent {
     static func standardPath(_ p: String) -> String {
@@ -283,7 +323,22 @@ final class AgentTools {
                                     "resolution": ["type": "string", "enum": ["1080p", "1440p", "4k"], "description": "MP4 only (default 1080p)."],
                                     "gif_width": ["type": "integer", "enum": [640, 960, 1280]], "gif_fps": ["type": "integer", "enum": [10, 15, 20]]])],
         ]
-        return t
+        return host.live ? t + liveDefinitions : t
+    }
+
+    /// Tools that drive the open editor (in the app only).
+    private var liveDefinitions: [[String: Any]] {
+        let time: [String: Any] = ["time": num, "timebase": ["type": "string", "enum": ["source", "output"]]]
+        return [
+            ["name": "list_open", "description": "Recordings open in MyScreen's editor, frontmost first, with their playheads.",
+             "inputSchema": ["type": "object", "properties": [String: Any]()]],
+            ["name": "open_recording", "description": "Open a recording in the editor so the person can watch you edit it (other tools open it too).",
+             "inputSchema": schema([:], required: ["path"])],
+            ["name": "seek", "description": "Move the editor's playhead (raw-recording time, or output time with timebase \"output\").",
+             "inputSchema": schema(time, required: ["time"])],
+            ["name": "play", "description": "Play the edited video in the editor (from `time` if given).", "inputSchema": schema(time)],
+            ["name": "pause", "description": "Pause playback in the editor.", "inputSchema": schema([:])],
+        ]
     }
 
     func call(_ name: String, _ a: [String: Any]) async throws -> [[String: Any]] {
@@ -291,25 +346,69 @@ final class AgentTools {
         if name == "list_recordings" {
             return text(Agent.recordings(in: a["folder"] as? String, limit: (a["limit"] as? Int) ?? 30))
         }
+        if name == "list_open", let live = host as? LiveAgentHost {
+            return text(live.editors.enumerated().compactMap { i, m -> [String: Any]? in
+                guard let v = m.video else { return nil }
+                return ["path": v.recording.movieURL.path, "title": v.title, "frontmost": i == 0,
+                        "playhead": Agent.r3(v.playhead), "output_duration": Agent.r3(v.outputDuration), "playing": v.clock.playing]
+            })
+        }
         let v = try await host.model(a["path"] as? String)
         switch name {
+        case "open_recording" where host.live:
+            if let w = v.window { AppController.shared.bringForward(w) }
+            return text(v.agentSummary)
+        case "seek" where host.live, "play" where host.live:
+            if let t = (a["time"] as? NSNumber)?.doubleValue {
+                let s = (a["timebase"] as? String) == "output" ? (v.movie?.sourceTime(at: t) ?? t) : t
+                v.seek(source: s)
+            }
+            if name == "play", !v.clock.playing { v.togglePlay() }
+            return text(["playhead": Agent.r3(v.playhead), "output_time": Agent.r3(v.outputTime), "playing": name == "play"])
+        case "pause" where host.live:
+            v.play(rate: 0)
+            return text(["playhead": Agent.r3(v.playhead), "playing": false])
         case "get_recording":
             return text(v.agentSummary)
         case "render_frames":
             return try await renderFrames(v, a)
         case "undo", "redo":
             guard let um = v.undoManager else { throw AgentError("Nothing to undo") }
-            if name == "undo" { guard um.canUndo else { throw AgentError("Nothing to undo") }; um.undo() }
-            else { guard um.canRedo else { throw AgentError("Nothing to redo") }; um.redo() }
+            let note: String
+            if name == "undo" { guard um.canUndo else { throw AgentError("Nothing to undo") }; note = um.undoMenuItemTitle; um.undo() }
+            else { guard um.canRedo else { throw AgentError("Nothing to redo") }; note = um.redoMenuItemTitle; um.redo() }
             v.saveNow()
+            if host.live { v.showAgentNote(note) }
             return text(v.agentState)
         case "export":
             return text(try await export(v, a))
         default:
+            // Where the change is, so the editor can show it.
+            var at = (a["start"] as? NSNumber)?.doubleValue
+            if at == nil, let i = a["index"] as? Int {
+                if name.hasSuffix("zoom"), i >= 0, i < v.segments.count { at = v.segments[i].start }
+                if name.hasSuffix("speedup"), i >= 0, i < v.speedSpans.count { at = v.speedSpans[i].start }
+            }
             try edit(v, name, a)
             v.saveNow()
+            if host.live { reflect(v, name, at) }
             return text(v.agentState)
         }
+    }
+
+    /// In the editor: select what changed, move the playhead there, say what happened.
+    private func reflect(_ v: VideoModel, _ name: String, _ at: Double?) {
+        if let t = at {
+            if name.hasSuffix("zoom"), !name.hasPrefix("delete"), let s = v.segments.first(where: { abs($0.start - t) < 0.002 }) {
+                v.selection = .segment(s.id)
+            } else if name.hasSuffix("speedup"), !name.hasPrefix("delete"), let s = v.speedSpans.first(where: { abs($0.start - t) < 0.002 }) {
+                v.selection = .speed(s.id)
+            } else {
+                v.selection = .none
+            }
+            v.seek(source: min(max(t, 0), v.duration))
+        }
+        v.showAgentNote(v.undoManager?.undoActionName.nilIfEmpty ?? name)
     }
 
     // ---- Editing ----
@@ -367,9 +466,15 @@ final class AgentTools {
 
     /// One edit, as one undo step.
     private func edit(_ v: VideoModel, _ name: String, _ a: [String: Any]) throws {
+        // Its own top-level group: a window's undo manager groups by event, and no event ends this one.
         let um = v.undoManager
+        let byEvent = um?.groupsByEvent ?? false
+        if um?.groupingLevel == 0 { um?.groupsByEvent = false }
         um?.beginUndoGrouping()
-        defer { um?.endUndoGrouping() }
+        defer {
+            um?.endUndoGrouping()
+            if byEvent { um?.groupsByEvent = true }
+        }
         switch name {
         case "trim":
             let s = try span(a, v, min: 0.5)
@@ -601,7 +706,265 @@ func writeLine(_ s: String, to fd: Int32) -> Bool {
     return true
 }
 
-/// `MyScreen --mcp`: serve MCP over stdin/stdout.
+// ---- Live: the app serves agents on a local socket; `--mcp` bridges stdio to it ----
+
+enum AgentSocket {
+    /// ~/Library/Application Support/MyScreen/agent.sock (MYSCREEN_AGENT_SOCKET overrides, for tests).
+    static var path: String {
+        if let p = ProcessInfo.processInfo.environment["MYSCREEN_AGENT_SOCKET"], !p.isEmpty { return p }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return support.appendingPathComponent("MyScreen/agent.sock").path
+    }
+
+    static func address(_ path: String) -> sockaddr_un? {
+        var a = sockaddr_un()
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: a.sun_path) else { return nil }
+        a.sun_family = sa_family_t(AF_UNIX)
+        a.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &a.sun_path) { buf in
+            buf.copyBytes(from: bytes)
+            buf[bytes.count] = 0
+        }
+        return a
+    }
+
+    static func withAddress<T>(_ a: inout sockaddr_un, _ f: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
+        withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { f($0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    }
+
+    static func noSigPipe(_ fd: Int32) {
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    /// A connection to the running app, or nil.
+    static func connect() -> Int32? {
+        guard var a = address(path) else { return nil }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        noSigPipe(fd)
+        if withAddress(&a, { Darwin.connect(fd, $0, $1) }) != 0 { close(fd); return nil }
+        return fd
+    }
+
+    /// Start MyScreen (in the background) when this binary is its app bundle and it isn't running.
+    @MainActor
+    static func launchApp() -> Bool {
+        let b = Bundle.main
+        guard AgentPrefs.enabled, b.bundleURL.pathExtension == "app", let id = b.bundleIdentifier else { return false }
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != me }) else {
+            return false
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = false
+        cfg.addsToRecentItems = false
+        cfg.createsNewApplicationInstance = true  // this process is an instance of the app too
+        var env = ["MYSCREEN_BACKGROUND": "1"]  // just the menu bar item, no capture bar
+        if let s = ProcessInfo.processInfo.environment["MYSCREEN_AGENT_SOCKET"] { env["MYSCREEN_AGENT_SOCKET"] = s }
+        cfg.environment = env
+        NSWorkspace.shared.openApplication(at: b.bundleURL, configuration: cfg)
+        return true
+    }
+}
+
+/// In the app: accepts agent connections, each an MCP session on the open editors.
+@MainActor
+final class AgentSocketServer: ObservableObject {
+    static let shared = AgentSocketServer()
+    @Published private(set) var clients = 0
+    @Published private(set) var listening = false
+    private var fd: Int32 = -1
+    private var source: DispatchSourceRead?
+
+    /// Listen while agent control is on.
+    func update() { if AgentPrefs.enabled { start() } else { stop() } }
+
+    private func start() {
+        guard fd < 0 else { return }
+        let path = AgentSocket.path
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        if let other = AgentSocket.connect() { close(other); return }  // another MyScreen serves already
+        unlink(path)
+        guard var a = AgentSocket.address(path) else { return }
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { return }
+        guard AgentSocket.withAddress(&a, { bind(s, $0, $1) }) == 0, chmod(path, 0o600) == 0, listen(s, 8) == 0 else {
+            close(s); return
+        }
+        _ = fcntl(s, F_SETFL, O_NONBLOCK)
+        fd = s
+        let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: .main)
+        src.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.acceptAll() } }
+        src.setCancelHandler { close(s) }
+        src.resume()
+        source = src
+        listening = true
+    }
+
+    /// Stop accepting; connected agents stay until they hang up (their calls get "off" errors).
+    private func stop() {
+        guard fd >= 0 else { return }
+        source?.cancel()
+        source = nil
+        fd = -1
+        listening = false
+        unlink(AgentSocket.path)
+    }
+
+    private func acceptAll() {
+        while fd >= 0 {
+            let c = accept(fd, nil, nil)
+            if c < 0 { return }
+            AgentSocket.noSigPipe(c)
+            _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK)
+            serve(c)
+        }
+    }
+
+    private func serve(_ c: Int32) {
+        clients += 1
+        let server = MCPServer(host: LiveAgentHost.shared)
+        var pending = 0, ended = false
+        let finish = { [weak self] in close(c); self?.clients -= 1 }
+        LineReader(fd: c).start(onLine: { line in
+            pending += 1
+            Task { @MainActor in
+                let r = await server.handle(line)
+                if let r, !ended { _ = writeLine(r, to: c) }
+                pending -= 1
+                if ended && pending == 0 { finish() }
+            }
+        }, onEnd: {
+            ended = true
+            if pending == 0 { finish() }
+        })
+    }
+}
+
+/// `--mcp`: relays stdio to the running app (starting it if needed), so edits happen live in its editors.
+/// If the app goes away it reconnects, replaying the handshake, or falls back to editing headless.
+@MainActor
+final class MCPBridge {
+    private let out: Int32
+    private var sock: Int32 = -1
+    private var local: MCPServer?
+    private var connecting = false
+    private var stdinEnded = false
+    private var initLines: [String] = []          // initialize + initialized, replayed to a new connection
+    private var initKey: String?
+    private var outstanding: [String: Any] = [:]  // requests without a reply yet
+    private var swallow: Set<String> = []         // replies to replayed requests
+    private var queue: [String] = []              // waiting for a connection
+
+    init(out: Int32) { self.out = out }
+
+    private static func parse(_ line: String) -> [String: Any]? {
+        line.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+    private static func key(_ id: Any) -> String { "\(type(of: id)):\(id)" }
+
+    func start() {
+        if let fd = AgentSocket.connect() {
+            attach(fd)
+        } else if AgentSocket.launchApp() {
+            connecting = true
+            retry(until: Date(timeIntervalSinceNow: 10))
+        } else {
+            goLocal()
+        }
+        LineReader(fd: STDIN_FILENO).start(onLine: { [self] line in fromAgent(line) },
+                                           onEnd: { [self] in stdinEnded = true; maybeExit() })
+    }
+
+    private func fromAgent(_ line: String) {
+        let msg = Self.parse(line)
+        let method = msg?["method"] as? String
+        if method == "initialize" || method == "notifications/initialized" { initLines.append(line) }
+        if let id = msg?["id"], method != nil {
+            outstanding[Self.key(id)] = id
+            if method == "initialize" { initKey = Self.key(id) }
+        }
+        forward(line)
+    }
+
+    private func forward(_ line: String) {
+        if let local {
+            Task { if let r = await local.handle(line) { self.toAgent(r) } }
+            return
+        }
+        if connecting || sock < 0 { queue.append(line); return }
+        if !writeLine(line, to: sock) { queue.append(line); dropped(sock) }
+    }
+
+    private func toAgent(_ line: String) {
+        if let id = Self.parse(line)?["id"] {
+            let k = Self.key(id)
+            if swallow.remove(k) != nil { return }
+            outstanding[k] = nil
+        }
+        _ = writeLine(line, to: out)
+        maybeExit()
+    }
+
+    private func attach(_ fd: Int32) {
+        sock = fd
+        connecting = false
+        LineReader(fd: fd).start(onLine: { [self] line in if sock == fd { toAgent(line) } },
+                                 onEnd: { [self] in dropped(fd) })
+        // A new connection after a drop: the handshake again (its reply is ours), then what waited.
+        for l in initLines where !queue.contains(l) {
+            if let id = Self.parse(l)?["id"], outstanding[Self.key(id)] == nil { swallow.insert(Self.key(id)) }
+            _ = writeLine(l, to: fd)
+        }
+        let q = queue
+        queue = []
+        q.forEach(forward)
+    }
+
+    private func dropped(_ fd: Int32) {
+        guard fd == sock else { return }
+        close(fd)
+        sock = -1
+        // Whatever the app was doing is lost; say so rather than run it twice.
+        for (k, id) in outstanding where k != initKey {
+            outstanding[k] = nil
+            let err: [String: Any] = ["jsonrpc": "2.0", "id": id,
+                                      "result": ["content": [["type": "text", "text": "MyScreen quit while doing this. Try again."]], "isError": true]]
+            if let d = try? JSONSerialization.data(withJSONObject: err) { _ = writeLine(String(decoding: d, as: UTF8.self), to: out) }
+        }
+        connecting = true
+        retry(until: Date(timeIntervalSinceNow: 5))
+        maybeExit()
+    }
+
+    private func retry(until deadline: Date) {
+        if let fd = AgentSocket.connect() { attach(fd); return }
+        if Date() > deadline { goLocal(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { MainActor.assumeIsolated { self.retry(until: deadline) } }
+    }
+
+    /// No app to talk to: edit headless in this process.
+    private func goLocal() {
+        let server = MCPServer(host: HeadlessAgentHost())
+        local = server
+        connecting = false
+        let q = queue
+        queue = []
+        let replay = initLines.filter { !q.contains($0) }
+        Task {
+            for l in replay { _ = await server.handle(l) }
+            q.forEach(self.forward)
+        }
+    }
+
+    private func maybeExit() {
+        if stdinEnded && outstanding.isEmpty && queue.isEmpty { exit(0) }
+    }
+}
+
+/// `MyScreen --mcp`: MCP over stdin/stdout, live in the app when it runs, else headless.
 @_cdecl("msui_mcp_run")
 public func msui_mcp_run() {
     MainActor.assumeIsolated {
@@ -611,20 +974,8 @@ public func msui_mcp_run() {
         dup2(STDERR_FILENO, STDOUT_FILENO)
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        let server = MCPServer(host: HeadlessAgentHost())
-        // At EOF, finish what's in flight (an export) before exiting.
-        var pending = 0, ended = false
-        LineReader(fd: STDIN_FILENO).start(onLine: { line in
-            pending += 1
-            Task { @MainActor in
-                if let r = await server.handle(line) { _ = writeLine(r, to: out) }
-                pending -= 1
-                if ended && pending == 0 { exit(0) }
-            }
-        }, onEnd: {
-            ended = true
-            if pending == 0 { exit(0) }
-        })
+        let bridge = MCPBridge(out: out)
+        bridge.start()
         app.run()
     }
 }
